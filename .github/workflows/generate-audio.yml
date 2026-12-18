@@ -2,6 +2,11 @@ name: Generate Pronunciation Audio
 
 on:
   workflow_dispatch:
+    inputs:
+      content_json:
+        description: 'Paste the JSON from node scripts/export-content.cjs --audio'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -24,7 +29,15 @@ jobs:
         run: pip install edge-tts
 
       - name: Generate audio files
-        run: python generate_audio_ci.py
+        env:
+          CONTENT_JSON: ${{ inputs.content_json }}
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('/tmp/dojo-content.json', 'w') as target:
+              json.dump(json.loads(os.environ['CONTENT_JSON']), target)
+          PY
+          python generate_audio_ci.py /tmp/dojo-content.json
 
       - name: Commit audio files
         if: always()

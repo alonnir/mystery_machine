@@ -1444,7 +1444,7 @@ body.is-offline { padding-top: 30px; }
     </div>
 
     <!-- FIREBASE & GAME LOGIC -->
-    <script src="word_details.js"></script>
+    <script src="content-store.js"></script>
     <script>
         // ============================================
         // FIREBASE AUTHENTICATION
@@ -1643,66 +1643,52 @@ body.is-offline { padding-top: 30px; }
             document.getElementById('mainMenu').style.display = 'flex';
         }
 
-        // ============================================
-        // MIGRATION (one-time, on first login)
-        // ============================================
-        async function runMigration() {
-            console.log('Starting word migration to Firestore...');
-            let batch = db.batch();
-            let count = 0;
-            const BATCH_SIZE = 490;
-            Object.keys(vocabulary).forEach(category => {
-                vocabulary[category].forEach(word => {
-                    const wordId = word.word.toLowerCase().replace(/\s+/g, '_');
-                    const docRef = db.collection('words').doc(wordId);
-                    batch.set(docRef, {
-                        word: word.word,
-                        definition: word.definition,
-                        pronunciation: word.pronunciation,
-                        category: category,
-                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                    }, { merge: true });
-                    count++;
-                    if (count % BATCH_SIZE === 0) {
-                        console.log('Committing batch with ' + count + ' words so far...');
-                        batch.commit();
-                        batch = db.batch();
-                    }
-                });
-            });
-            if (count % BATCH_SIZE !== 0) {
-                await batch.commit();
+        // Complete learning records, loaded from one Firestore collection.
+        const contentRecords = new Map();
+        let sectionWords = ContentStore.group([]);
+        let wordSynonyms = {};
+        let wordAntonyms = {};
+        let britVsAmericanVocab = [];
+        let britVsAmericanSpelling = [];
+        let aVsBComparisons = {};
+
+        function rebuildContentCaches() {
+            sectionWords = ContentStore.group([...contentRecords.values()]);
+            allWordsFlat = sectionWords.vocabulary;
+            firebaseWordsCache = {};
+            wordSynonyms = {};
+            wordAntonyms = {};
+            for (const word of allWordsFlat) {
+                (firebaseWordsCache[word.category] ||= []).push(word);
+                const synonym = word.quizSynonym || word.synonyms?.[0];
+                const antonym = word.quizAntonym || word.antonyms?.[0];
+                if (synonym) wordSynonyms[word.word] = synonym;
+                if (antonym) wordAntonyms[word.word] = antonym;
             }
-            await db.collection('migrationStatus').doc('migrateWords').set({
-                completed: true,
-                timestamp: firebase.firestore.FieldValue.serverTimestamp(),
-                wordCount: count
-            });
-            console.log('Migration complete: ' + count + ' words');
+            britVsAmericanVocab = sectionWords.britam.filter(word => word.category === 'vocab');
+            britVsAmericanSpelling = sectionWords.britam.filter(word => word.category === 'spelling');
+            aVsBComparisons = Object.fromEntries(sectionWords.avsb.map(word => [word.compKey, {
+                ...word.comparison, rows:word.comparison.rows.map(row => row.cells)
+            }]));
         }
 
-        // ============================================
-        // FIRESTORE LOADING
-        // ============================================
+        function upsertContentRecord(id, data) {
+            contentRecords.set(id, ContentStore.record(id, data));
+            rebuildContentCaches();
+        }
+        window.updateContentDetails = function(id, details) {
+            const word = contentRecords.get(id);
+            if (word) upsertContentRecord(id, {...word, ...details});
+        };
+
         async function loadWordsFromFirestore() {
             const snapshot = await db.collection('words').get();
-            firebaseWordsCache = {};
-            allWordsFlat = [];
-            snapshot.forEach(doc => {
-                const data = doc.data();
-                const wordObj = {
-                    id: doc.id,
-                    word: data.word,
-                    definition: data.definition,
-                    pronunciation: data.pronunciation,
-                    category: data.category
-                };
-                if (!firebaseWordsCache[data.category]) {
-                    firebaseWordsCache[data.category] = [];
-                }
-                firebaseWordsCache[data.category].push(wordObj);
-                allWordsFlat.push(wordObj);
-            });
+            if (snapshot.empty) throw new Error('No saved learning content is available yet.');
+            // Validate everything before replacing an already loaded cache.
+            const records = snapshot.docs.map(doc => ContentStore.record(doc.id, doc.data()));
+            contentRecords.clear();
+            records.forEach(word => contentRecords.set(word.firestoreId, word));
+            rebuildContentCaches();
         }
 
         async function loadUserProgressFromFirestore(userId) {
@@ -1788,47 +1774,15 @@ body.is-offline { padding-top: 30px; }
         async function unlockGame() {
             currentUserId = auth.currentUser.uid;
 
-            // Check if migration is needed
-            try {
-                const migDoc = await db.collection('migrationStatus').doc('migrateWords').get();
-                if (!migDoc.exists || !migDoc.data().completed) {
-                    await runMigration();
-                }
-            } catch (err) {
-                console.warn('Migration check failed:', err);
-            }
-
-            // Check if v2 migration is needed
-            try {
-                const migDoc2 = await db.collection('migrationStatus').doc('migrateWords_v2').get();
-                if (!migDoc2.exists || !migDoc2.data().completed) {
-                    await runMigration();
-                    const snapshot = await db.collection('words').get();
-                    await db.collection('migrationStatus').doc('migrateWords_v2').set({
-                        completed: true,
-                        timestamp: firebase.firestore.FieldValue.serverTimestamp(),
-                        wordCount: snapshot.size
-                    });
-                }
-            } catch (err) {
-                console.warn('V2 migration check failed:', err);
-            }
-
-            // Load words from Firestore
             try {
                 await loadWordsFromFirestore();
             } catch (err) {
-                console.warn('Failed to load words from Firestore, using local:', err);
-                firebaseWordsCache = {};
-                allWordsFlat = [];
-                Object.keys(vocabulary).forEach(cat => {
-                    firebaseWordsCache[cat] = vocabulary[cat].map(w => ({
-                        id: w.word.toLowerCase().replace(/\s+/g, '_'),
-                        word: w.word, definition: w.definition,
-                        pronunciation: w.pronunciation, category: cat
-                    }));
-                    allWordsFlat = allWordsFlat.concat(firebaseWordsCache[cat]);
-                });
+                console.warn('Could not load learning content:', err);
+                showLogin();
+                const errorMsg = document.getElementById('errorMessage');
+                errorMsg.textContent = 'Could not load your words. Connect to the internet and reload. Previously loaded words are available offline on this device.';
+                errorMsg.classList.add('show');
+                return;
             }
 
             // Load user progress
@@ -1839,9 +1793,6 @@ body.is-offline { padding-top: 30px; }
                 console.warn('Failed to load progress:', err);
                 userProgressCache = {};
             }
-
-            // Load community-added words
-            await loadCommunityWords();
 
             // Load best streak
             await loadBestStreak();
@@ -1866,1037 +1817,6 @@ body.is-offline { padding-top: 30px; }
         // ============================================
         // GAME CODE
         // ============================================
-
-        const vocabulary = {
-            positive: [
-                {word: "Amicable", definition: "Having a spirit of friendliness; without serious disagreement.", pronunciation: "AM-ih-kuh-bul"},
-                {word: "Benevolent", definition: "Well meaning and kindly.", pronunciation: "buh-NEV-uh-lent"},
-                {word: "Coherent", definition: "Logical and consistent.", pronunciation: "koh-HEER-uhnt"},
-                {word: "Commensurate", definition: "Corresponding in size or degree; in proportion.", pronunciation: "kuh-MEN-suh-rit"},
-                {word: "Commendable", definition: "Deserving praise.", pronunciation: "kuh-MEN-duh-buhl"},
-                {word: "Congenial", definition: "Pleasant because of similar personality or interests.", pronunciation: "kon-JEE-nee-ul"},
-                {word: "Conscientious", definition: "Wishing to do one's work or duty well and thoroughly.", pronunciation: "kon-shee-EN-shus"},
-                {word: "Convivial", definition: "Friendly, lively, and enjoyable.", pronunciation: "kon-VIV-ee-ul"},
-                {word: "Courageous", definition: "Not deterred by danger or pain; brave.", pronunciation: "kuh-RAY-juhs"},
-                {word: "Diligent", definition: "Having or showing care and conscientiousness in one's work.", pronunciation: "DIL-i-jent"},
-                {word: "Eloquent", definition: "Fluent or persuasive in speaking or writing.", pronunciation: "EL-oh-kwent"},
-                {word: "Empathetic", definition: "Showing an ability to understand and share the feelings of another.", pronunciation: "em-puh-THET-ik"},
-                {word: "Erudite", definition: "Having or showing great knowledge or learning.", pronunciation: "ER-yoo-dyt"},
-                {word: "Ethical", definition: "Relating to moral principles.", pronunciation: "ETH-ih-kul"},
-                {word: "Exemplary", definition: "Serving as a desirable model; very good.", pronunciation: "ig-ZEM-pluh-ree"},
-                {word: "Fastidious", definition: "Very attentive to detail; meticulous.", pronunciation: "fas-TID-ee-uhs"},
-                {word: "Fortuitous", definition: "Happening by lucky chance; fortunate.", pronunciation: "for-TOO-ih-tuhs"},
-                {word: "Generous", definition: "Showing readiness to give more than expected.", pronunciation: "JEN-er-uhs"},
-                {word: "Gregarious", definition: "Fond of company; sociable.", pronunciation: "grih-GAIR-ee-uhs"},
-                {word: "Humble", definition: "Having a modest estimate of one's importance.", pronunciation: "HUM-buhl"},
-                {word: "Impartial", definition: "Treating all rivals or disputants equally.", pronunciation: "im-PAR-shuhl"},
-                {word: "Indefatigable", definition: "Persisting tirelessly.", pronunciation: "in-dih-FAT-ih-guh-buhl"},
-                {word: "Inimitable", definition: "So good as to be impossible to copy.", pronunciation: "in-IM-ih-tuh-buhl"},
-                {word: "Innovative", definition: "Featuring new methods; advanced and original.", pronunciation: "IN-oh-vay-tiv"},
-                {word: "Judicious", definition: "Having or showing good judgment or sense.", pronunciation: "joo-DISH-uhs"},
-                {word: "Magnanimous", definition: "Generous or forgiving, especially towards a rival.", pronunciation: "mag-NAN-ih-muhs"},
-                {word: "Meticulous", definition: "Showing great attention to detail; very careful.", pronunciation: "meh-TIK-yoo-luhs"},
-                {word: "Munificent", definition: "Larger or more generous than usual or necessary.", pronunciation: "myoo-NIF-ih-suhnt"},
-                {word: "Objective", definition: "Not influenced by personal feelings in considering facts.", pronunciation: "uhb-JEK-tiv"},
-                {word: "Optimistic", definition: "Hopeful and confident about the future.", pronunciation: "op-tih-MIS-tik"},
-                {word: "Perspicacious", definition: "Having a ready insight into and understanding of things.", pronunciation: "per-spi-KAY-shuhs"},
-                {word: "Philanthropic", definition: "Seeking to promote welfare of others through donations.", pronunciation: "fil-an-THROP-ik"},
-                {word: "Pragmatic", definition: "Dealing with things sensibly and realistically.", pronunciation: "prag-MAT-ik"},
-                {word: "Prudent", definition: "Acting with or showing care and thought for the future.", pronunciation: "PROO-dent"},
-                {word: "Sagacious", definition: "Having or showing keen mental discernment and good judgement.", pronunciation: "suh-GAY-shuhs"},
-                {word: "Scrupulous", definition: "Diligent, thorough, and extremely attentive to details.", pronunciation: "SKROO-pyoo-luhs"},
-                {word: "Stalwart", definition: "Loyal, reliable, and hard-working.", pronunciation: "STAWL-wert"},
-                {word: "Steadfast", definition: "Resolutely or dutifully firm and unwavering.", pronunciation: "STED-fast"},
-                {word: "Tenacious", definition: "Tending to keep a firm hold of something; persistent.", pronunciation: "teh-NAY-shuhs"},
-                {word: "Trustworthy", definition: "Able to be relied on as honest or truthful.", pronunciation: "TRUST-wur-thee"},
-                {word: "Venerable", definition: "Accorded great respect due to age or wisdom.", pronunciation: "VEN-uh-ruh-buhl"},
-                {word: "Veracious", definition: "Speaking or representing the truth.", pronunciation: "vuh-RAY-shuhs"},
-                {word: "Virtuous", definition: "Having or showing high moral standards.", pronunciation: "VUR-choo-uhs"}
-            ],
-            negative: [
-                {word: "Aberrant", definition: "Departing from an accepted standard.", pronunciation: "uh-BER-uhnt"},
-                {word: "Abrasive", definition: "Showing little concern for others' feelings; harsh.", pronunciation: "uh-BRAY-siv"},
-                {word: "Aloof", definition: "Not friendly or forthcoming; cool and distant.", pronunciation: "uh-LOOF"},
-                {word: "Apathetic", definition: "Showing or feeling no interest or concern.", pronunciation: "ap-uh-THET-ik"},
-                {word: "Arrogant", definition: "Having an exaggerated sense of one's importance or abilities.", pronunciation: "AR-uh-gunt"},
-                {word: "Avaricious", definition: "Having extreme greed for wealth or material gain.", pronunciation: "av-uh-RISH-uhs"},
-                {word: "Bellicose", definition: "Demonstrating aggression and willingness to fight.", pronunciation: "BEL-ih-kohs"},
-                {word: "Belligerent", definition: "Hostile and aggressive.", pronunciation: "buh-LIJ-er-uhnt"},
-                {word: "Cantankerous", definition: "Bad-tempered, argumentative, and uncooperative.", pronunciation: "kan-TANK-uh-ruhs"},
-                {word: "Capricious", definition: "Given to sudden changes of mood or behaviour.", pronunciation: "kuh-PRISH-uhs"},
-                {word: "Conceited", definition: "Excessively proud of oneself; vain.", pronunciation: "kuhn-SEE-tid"},
-                {word: "Conniving", definition: "Given to conspiring to do something harmful.", pronunciation: "kuh-NY-ving"},
-                {word: "Curmudgeonly", definition: "Bad-tempered or surly.", pronunciation: "kur-MUJ-uhn-lee"},
-                {word: "Dastardly", definition: "Wicked and cruel.", pronunciation: "DAS-tuhd-lee"},
-                {word: "Deceitful", definition: "Guilty of deceiving or misleading others.", pronunciation: "dih-SEET-fuhl"},
-                {word: "Derisive", definition: "Expressing contempt or ridicule.", pronunciation: "dih-RY-siv"},
-                {word: "Dogmatic", definition: "Inclined to lay down principles as incontrovertibly true.", pronunciation: "dog-MAT-ik"},
-                {word: "Duplicitous", definition: "Deceitful.", pronunciation: "doo-PLIS-ih-tuhs"},
-                {word: "Egocentric", definition: "Thinking only of oneself; self-centered.", pronunciation: "ee-goh-SEN-trik"},
-                {word: "Fallacious", definition: "Based on a mistaken belief.", pronunciation: "fuh-LAY-shuhs"},
-                {word: "Glib", definition: "Fluent but insincere and shallow.", pronunciation: "GLIB"},
-                {word: "Haughty", definition: "Arrogantly superior and disdainful.", pronunciation: "HAW-tee"},
-                {word: "Hubristic", definition: "Excessively proud or self-confident.", pronunciation: "hyoo-BRIS-tik"},
-                {word: "Hypocritical", definition: "Behaving contrary to one's stated beliefs.", pronunciation: "hip-uh-KRIT-ih-kuhl"},
-                {word: "Imperious", definition: "Arrogant and domineering.", pronunciation: "im-PEER-ee-uhs"},
-                {word: "Impetuous", definition: "Acting quickly without thought or care.", pronunciation: "im-PECH-oo-uhs"},
-                {word: "Indolent", definition: "Wanting to avoid activity or exertion; lazy.", pronunciation: "IN-duh-lent"},
-                {word: "Insolent", definition: "Showing a rude lack of respect.", pronunciation: "IN-suh-luhnt"},
-                {word: "Lascivious", definition: "Feeling overt sexual desire.", pronunciation: "luh-SIV-ee-uhs"},
-                {word: "Malevolent", definition: "Having or showing a wish to do evil to others.", pronunciation: "muh-LEV-uh-luhnt"},
-                {word: "Mendacious", definition: "Not telling the truth; lying.", pronunciation: "men-DAY-shuhs"},
-                {word: "Miserly", definition: "Of or characteristic of a miser.", pronunciation: "MY-zer-lee"},
-                {word: "Narcissistic", definition: "Having excessive interest in oneself.", pronunciation: "nar-sih-SIS-tik"},
-                {word: "Nefarious", definition: "Wicked or criminal.", pronunciation: "nih-FAIR-ee-uhs"},
-                {word: "Obsequious", definition: "Obedient or attentive to an excessive degree.", pronunciation: "uhb-SEE-kwee-uhs"},
-                {word: "Obstinate", definition: "Stubbornly refusing to change one's opinion.", pronunciation: "OB-stih-nuht"},
-                {word: "Obtrusive", definition: "Noticeable in an unwelcome or intrusive way.", pronunciation: "uhb-TROO-siv"},
-                {word: "Ostentatious", definition: "Characterized by pretentious display; showy.", pronunciation: "os-ten-TAY-shuhs"},
-                {word: "Parsimonious", definition: "Very unwilling to spend money or use resources.", pronunciation: "par-sih-MOH-nee-uhs"},
-                {word: "Pedantic", definition: "Excessively concerned with minor details or rules.", pronunciation: "peh-DAN-tik"},
-                {word: "Perverse", definition: "Showing a deliberate desire to behave unreasonably.", pronunciation: "puh-VURS"},
-                {word: "Petulant", definition: "Childishly sulky or bad-tempered.", pronunciation: "PECH-uh-luhnt"},
-                {word: "Pompous", definition: "Affectedly grand or self-important.", pronunciation: "POM-puhs"},
-                {word: "Pretentious", definition: "Attempting to impress by affecting greater importance.", pronunciation: "prih-TEN-shuhs"},
-                {word: "Pugnacious", definition: "Eager or quick to argue or fight.", pronunciation: "pug-NAY-shuhs"},
-                {word: "Quarrelsome", definition: "Given to or characterized by quarrelling.", pronunciation: "KWOR-uhl-suhm"},
-                {word: "Querulous", definition: "Complaining in a petulant or whining manner.", pronunciation: "KWER-uh-luhs"},
-                {word: "Rapacious", definition: "Aggressively greedy.", pronunciation: "ruh-PAY-shuhs"},
-                {word: "Recalcitrant", definition: "Having an obstinately uncooperative attitude.", pronunciation: "rih-KAL-sih-truhnt"},
-                {word: "Sanctimonious", definition: "Making a show of being morally superior.", pronunciation: "sank-tih-MOH-nee-uhs"},
-                {word: "Sardonic", definition: "Grimly mocking or cynical.", pronunciation: "sar-DON-ik"},
-                {word: "Slovenly", definition: "Messy and dirty; careless.", pronunciation: "SLUV-uhn-lee"},
-                {word: "Surreptitious", definition: "Kept secret, especially because not approved of.", pronunciation: "sur-uhp-TISH-uhs"},
-                {word: "Truculent", definition: "Eager or quick to argue or fight; aggressively defiant.", pronunciation: "TRUK-yoo-lent"},
-                {word: "Uncouth", definition: "Lacking good manners or refinement.", pronunciation: "un-KOOTH"},
-                {word: "Unscrupulous", definition: "Having no moral principles; not honest or fair.", pronunciation: "un-SKROO-pyoo-luhs"},
-                {word: "Vacuous", definition: "Having or showing a lack of thought or intelligence.", pronunciation: "VAK-yoo-uhs"},
-                {word: "Vindictive", definition: "Having or showing a strong desire for revenge.", pronunciation: "vin-DIK-tiv"}
-            ],
-            descriptive: [
-                {word: "Aberration", definition: "A departure from what is normal or expected.", pronunciation: "ab-uh-RAY-shuhn"},
-                {word: "Accentuate", definition: "Make more noticeable or prominent.", pronunciation: "ak-SEN-choo-ayt"},
-                {word: "Adamant", definition: "Refusing to be persuaded or to change one's mind.", pronunciation: "AD-uh-muhnt"},
-                {word: "Alluring", definition: "Powerfully and mysteriously attractive.", pronunciation: "uh-LOOR-ing"},
-                {word: "Anachronism", definition: "A thing belonging to a period other than that in which it exists.", pronunciation: "uh-NAK-ruh-niz-uhm"},
-                {word: "Ardent", definition: "Enthusiastic or passionate.", pronunciation: "AR-duhnt"},
-                {word: "Baleful", definition: "Threatening harm; menacing.", pronunciation: "BAYL-fuhl"},
-                {word: "Cacophony", definition: "A harsh, discordant mixture of sounds.", pronunciation: "kuh-KOF-uh-nee"},
-                {word: "Chaotic", definition: "In a state of complete confusion and disorder.", pronunciation: "kay-OT-ik"},
-                {word: "Clandestine", definition: "Kept secret or done secretively.", pronunciation: "klan-DES-tin"},
-                {word: "Cogent", definition: "Clear, logical, and convincing.", pronunciation: "KOH-juhnt"},
-                {word: "Congruent", definition: "In agreement or harmony.", pronunciation: "KONG-groo-uhnt"},
-                {word: "Convoluted", definition: "Extremely complex and difficult to follow.", pronunciation: "KON-vuh-loo-tid"},
-                {word: "Cornucopia", definition: "An abundant supply of good things.", pronunciation: "kor-nuh-KOH-pee-uh"},
-                {word: "Cryptic", definition: "Having a meaning that is mysterious or obscure.", pronunciation: "KRIP-tik"},
-                {word: "Decorous", definition: "In keeping with good taste and propriety.", pronunciation: "DEK-uh-ruhs"},
-                {word: "Discombobulated", definition: "Confused and disconcerted.", pronunciation: "dis-kuhm-BOB-yoo-lay-tid"},
-                {word: "Ebullient", definition: "Cheerful and full of energy.", pronunciation: "ih-BUL-yuhnt"},
-                {word: "Effervescent", definition: "Vivacious and enthusiastic.", pronunciation: "ef-er-VES-uhnt"},
-                {word: "Enigmatic", definition: "Difficult to interpret or understand; mysterious.", pronunciation: "en-ig-MAT-ik"},
-                {word: "Ephemeral", definition: "Lasting for a very short time.", pronunciation: "ih-FEM-er-ul"},
-                {word: "Ethereal", definition: "Extremely delicate and light; otherworldly.", pronunciation: "ih-THEER-ee-uhl"},
-                {word: "Euphoric", definition: "Characterized by intense excitement and happiness.", pronunciation: "yoo-FOR-ik"},
-                {word: "Florid", definition: "Having a red complexion; elaborately intricate.", pronunciation: "FLOR-id"},
-                {word: "Furtive", definition: "Attempting to avoid notice; secretive.", pronunciation: "FUR-tiv"},
-                {word: "Garrulous", definition: "Excessively talkative, especially on trivial matters.", pronunciation: "GAR-uh-luhs"},
-                {word: "Haphazard", definition: "Lacking any obvious principle of organization.", pronunciation: "hap-HAZ-uhrd"},
-                {word: "Immaculate", definition: "Perfectly clean, neat, or tidy.", pronunciation: "ih-MAK-yoo-lit"},
-                {word: "Impervious", definition: "Not allowing fluid to pass through; unable to be affected.", pronunciation: "im-PUR-vee-uhs"},
-                {word: "Incongruous", definition: "Not in harmony; out of place.", pronunciation: "in-KONG-groo-uhs"},
-                {word: "Inscrutable", definition: "Impossible to understand or interpret.", pronunciation: "in-SKROO-tuh-buhl"},
-                {word: "Invidious", definition: "Likely to arouse resentment or anger in others.", pronunciation: "in-VID-ee-uhs"},
-                {word: "Jocular", definition: "Fond of or characterized by joking; humorous.", pronunciation: "JOK-yoo-luhr"},
-                {word: "Laconic", definition: "Using very few words.", pronunciation: "luh-KON-ik"},
-                {word: "Loquacious", definition: "Tending to talk a great deal; talkative.", pronunciation: "loh-KWAY-shuhs"},
-                {word: "Luminous", definition: "Full of or shedding light; bright.", pronunciation: "LOO-mih-nuhs"},
-                {word: "Mercurial", definition: "Subject to sudden or unpredictable changes of mood.", pronunciation: "mur-KYOOR-ee-uhl"},
-                {word: "Myriad", definition: "Countless or extremely great in number.", pronunciation: "MIR-ee-ad"},
-                {word: "Nebulous", definition: "In the form of a cloud or haze; vague.", pronunciation: "NEB-yuh-lus"},
-                {word: "Opulent", definition: "Ostentatiously rich and luxurious.", pronunciation: "OP-yoo-luhnt"},
-                {word: "Palpable", definition: "Able to be touched or felt; obvious.", pronunciation: "PAL-puh-buhl"},
-                {word: "Penurious", definition: "Extremely poor; poverty-stricken.", pronunciation: "peh-NYOOR-ee-uhs"},
-                {word: "Placid", definition: "Not easily upset or excited.", pronunciation: "PLAS-id"},
-                {word: "Precarious", definition: "Not securely held; dangerously likely to fall.", pronunciation: "prih-KAIR-ee-uhs"},
-                {word: "Pristine", definition: "In its original condition; unspoilt.", pronunciation: "PRIS-teen"},
-                {word: "Quaint", definition: "Attractively unusual or old-fashioned.", pronunciation: "KWAYNT"},
-                {word: "Resplendent", definition: "Impressive through being richly colourful or sumptuous.", pronunciation: "rih-SPLEN-dent"},
-                {word: "Scintillating", definition: "Sparkling or shining brightly.", pronunciation: "SIN-tih-lay-ting"},
-                {word: "Serendipitous", definition: "Occurring or discovered by chance in a happy way.", pronunciation: "ser-en-DIP-ih-tuhs"},
-                {word: "Somnolent", definition: "Sleepy; drowsy.", pronunciation: "SOM-nuh-luhnt"},
-                {word: "Stoic", definition: "Enduring pain without showing feelings or complaining.", pronunciation: "STOH-ik"},
-                {word: "Succinct", definition: "Briefly and clearly expressed.", pronunciation: "suhk-SINKT"},
-                {word: "Superfluous", definition: "Unnecessary, especially through being more than enough.", pronunciation: "soo-PUR-floo-uhs"},
-                {word: "Tawdry", definition: "Showy but cheap and of poor quality.", pronunciation: "TAW-dree"},
-                {word: "Tempestuous", definition: "Characterized by strong and turbulent emotion.", pronunciation: "tem-PES-choo-uhs"},
-                {word: "Torpid", definition: "Mentally or physically inactive; lethargic.", pronunciation: "TOR-pid"},
-                {word: "Ubiquitous", definition: "Present, appearing, or found everywhere.", pronunciation: "yoo-BIK-wi-tuhs"},
-                {word: "Unctuous", definition: "Excessively flattering; oily.", pronunciation: "UNK-choo-uhs"},
-                {word: "Undulating", definition: "Moving with a smooth wave-like motion.", pronunciation: "UN-dyoo-lay-ting"},
-                {word: "Vicarious", definition: "Experienced through the feelings of another person.", pronunciation: "vy-KAIR-ee-uhs"},
-                {word: "Vivacious", definition: "Attractively lively and animated.", pronunciation: "vih-VAY-shuhs"},
-                {word: "Volatile", definition: "Liable to change rapidly and unpredictably.", pronunciation: "VOL-uh-tyl"}
-            ],
-            abstract: [
-                {word: "Altruism", definition: "Selfless concern for the well-being of others.", pronunciation: "AL-troo-iz-uhm"},
-                {word: "Ambiguity", definition: "The quality of being open to more than one interpretation.", pronunciation: "am-bih-GYOO-ih-tee"},
-                {word: "Anathema", definition: "Something or someone that one vehemently dislikes.", pronunciation: "uh-NATH-uh-muh"},
-                {word: "Autonomy", definition: "The right or condition of self-government.", pronunciation: "aw-TON-uh-mee"},
-                {word: "Axiom", definition: "A statement regarded as self-evidently true.", pronunciation: "AK-see-uhm"},
-                {word: "Camaraderie", definition: "Mutual trust and friendship among people.", pronunciation: "kam-uh-RAH-duh-ree"},
-                {word: "Complacency", definition: "Uncritical satisfaction with oneself or achievements.", pronunciation: "kuhm-PLAY-suhn-see"},
-                {word: "Dichotomy", definition: "A division or contrast between two things.", pronunciation: "dy-KOT-uh-mee"},
-                {word: "Dogma", definition: "Principles laid down as incontrovertibly true.", pronunciation: "DOG-muh"},
-                {word: "Duality", definition: "The quality or condition of being dual.", pronunciation: "doo-AL-ih-tee"},
-                {word: "Elation", definition: "Great happiness and exhilaration.", pronunciation: "ih-LAY-shuhn"},
-                {word: "Empathy", definition: "The ability to understand and share another's feelings.", pronunciation: "EM-puh-thee"},
-                {word: "Ennui", definition: "A feeling of listlessness from lack of excitement.", pronunciation: "ON-wee"},
-                {word: "Epiphany", definition: "A moment of sudden and great revelation.", pronunciation: "ih-PIF-uh-nee"},
-                {word: "Epistemic", definition: "Relating to knowledge or the study of knowledge.", pronunciation: "ep-ih-STEE-mik"},
-                {word: "Equanimity", definition: "Mental calmness and composure.", pronunciation: "ee-kwuh-NIM-ih-tee"},
-                {word: "Ethos", definition: "The characteristic spirit of a culture or community.", pronunciation: "EE-thos"},
-                {word: "Expediency", definition: "The quality of being convenient and practical.", pronunciation: "ik-SPEE-dee-uhn-see"},
-                {word: "Fallacy", definition: "A mistaken belief based on unsound arguments.", pronunciation: "FAL-uh-see"},
-                {word: "Fortitude", definition: "Courage in pain or adversity.", pronunciation: "FOR-tih-tood"},
-                {word: "Hegemony", definition: "Leadership or dominance, especially by one state over others.", pronunciation: "hih-JEM-uh-nee"},
-                {word: "Hubris", definition: "Excessive pride or self-confidence.", pronunciation: "HYOO-bris"},
-                {word: "Idealism", definition: "The practice of forming or pursuing ideals.", pronunciation: "eye-DEE-uh-liz-uhm"},
-                {word: "Idiosyncrasy", definition: "A mode of behaviour peculiar to an individual.", pronunciation: "id-ee-oh-SINK-ruh-see"},
-                {word: "Incongruity", definition: "The state of being out of place or inconsistent.", pronunciation: "in-kuhn-GROO-ih-tee"},
-                {word: "Infamy", definition: "The state of being well known for bad quality or deed.", pronunciation: "IN-fuh-mee"},
-                {word: "Insouciance", definition: "Casual lack of concern.", pronunciation: "in-SOO-see-uhns"},
-                {word: "Introspection", definition: "Examination of one's own mental processes.", pronunciation: "in-truh-SPEK-shuhn"},
-                {word: "Levity", definition: "Humour or frivolity, especially inappropriate.", pronunciation: "LEV-ih-tee"},
-                {word: "Malfeasance", definition: "Wrongdoing, especially by a public official.", pronunciation: "mal-FEE-zuhns"},
-                {word: "Malaise", definition: "A general feeling of discomfort or unease.", pronunciation: "muh-LAYZ"},
-                {word: "Nuance", definition: "A subtle difference in meaning or expression.", pronunciation: "NOO-ahns"},
-                {word: "Omnipotence", definition: "The quality of having unlimited power.", pronunciation: "om-NIP-uh-tuhns"},
-                {word: "Omniscience", definition: "The state of knowing everything.", pronunciation: "om-NISH-uhns"},
-                {word: "Optimism", definition: "Hopefulness and confidence about the future.", pronunciation: "OP-tih-miz-uhm"},
-                {word: "Paradigm", definition: "A typical example or pattern; a model.", pronunciation: "PAR-uh-dym"},
-                {word: "Paradox", definition: "A seemingly contradictory statement that may be true.", pronunciation: "PAR-uh-doks"},
-                {word: "Pathos", definition: "A quality that evokes pity or sadness.", pronunciation: "PAY-thos"},
-                {word: "Perseverance", definition: "Persistence despite difficulty or delay.", pronunciation: "pur-suh-VEER-uhns"},
-                {word: "Pessimism", definition: "A tendency to see the worst aspect of things.", pronunciation: "PES-ih-miz-uhm"},
-                {word: "Piety", definition: "The quality of being religious or reverent.", pronunciation: "PY-uh-tee"},
-                {word: "Pragmatism", definition: "A practical approach to problems and affairs.", pronunciation: "PRAG-muh-tiz-um"},
-                {word: "Proactivity", definition: "Taking action to make changes rather than reacting.", pronunciation: "proh-ak-TIV-ih-tee"},
-                {word: "Quintessence", definition: "The most perfect or typical example of something.", pronunciation: "kwin-TES-uhns"},
-                {word: "Recapitulation", definition: "A summary; act of summarising.", pronunciation: "ree-kuh-pich-uh-LAY-shuhn"},
-                {word: "Reciprocity", definition: "The practice of exchanging things for mutual benefit.", pronunciation: "res-ih-PROS-ih-tee"},
-                {word: "Resilience", definition: "The capacity to recover quickly from difficulties.", pronunciation: "rih-ZIL-yuhns"},
-                {word: "Reverence", definition: "Deep respect for someone or something.", pronunciation: "REV-er-uhns"},
-                {word: "Sanctity", definition: "The state or quality of being holy or sacred.", pronunciation: "SANK-tih-tee"},
-                {word: "Serendipity", definition: "The occurrence of events by chance in a happy way.", pronunciation: "ser-en-DIP-ih-tee"},
-                {word: "Solipsism", definition: "The view that the self is all that can be known to exist.", pronunciation: "SOL-ip-siz-uhm"},
-                {word: "Sophistry", definition: "The use of fallacious arguments to deceive.", pronunciation: "SOF-is-tree"},
-                {word: "Synergy", definition: "The interaction of elements to produce a combined effect.", pronunciation: "SIN-er-jee"},
-                {word: "Temerity", definition: "Excessive confidence or boldness; audacity.", pronunciation: "tuh-MER-ih-tee"},
-                {word: "Tranquility", definition: "The quality of being calm and peaceful.", pronunciation: "tran-KWIL-ih-tee"},
-                {word: "Veracity", definition: "Conformity to facts; accuracy.", pronunciation: "vuh-RAS-ih-tee"},
-                {word: "Zeitgeist", definition: "The defining spirit or mood of a particular period.", pronunciation: "TSYT-gyst"}
-            ],
-            actions: [
-                {word: "Abdicate", definition: "Renounce one's throne or give up a responsibility.", pronunciation: "AB-dih-kayt"},
-                {word: "Acquiesce", definition: "Accept something reluctantly but without protest.", pronunciation: "ak-wee-ES"},
-                {word: "Admonish", definition: "Warn or reprimand someone firmly.", pronunciation: "ad-MON-ish"},
-                {word: "Advocate", definition: "Publicly recommend or support.", pronunciation: "AD-vuh-kayt"},
-                {word: "Belittle", definition: "Make someone or something seem unimportant.", pronunciation: "bih-LIT-uhl"},
-                {word: "Capitulate", definition: "Cease to resist an opponent; surrender.", pronunciation: "kuh-PICH-uh-layt"},
-                {word: "Circumscribe", definition: "Restrict in scope or area.", pronunciation: "SUR-kuhm-skryb"},
-                {word: "Coalesce", definition: "Come together to form one mass or whole.", pronunciation: "koh-uh-LES"},
-                {word: "Coerce", definition: "Persuade using force or threats.", pronunciation: "koh-URS"},
-                {word: "Cogitate", definition: "Think deeply about something.", pronunciation: "KOJ-ih-tayt"},
-                {word: "Condone", definition: "Accept behaviour considered morally wrong.", pronunciation: "kuhn-DOHN"},
-                {word: "Conflate", definition: "Combine two or more ideas into one.", pronunciation: "kuhn-FLAYT"},
-                {word: "Corroborate", definition: "Confirm or give support to a statement.", pronunciation: "kuh-ROB-uh-rayt"},
-                {word: "Decry", definition: "Publicly denounce.", pronunciation: "dih-KRY"},
-                {word: "Defenestrate", definition: "Throw someone out of a window.", pronunciation: "dee-FEN-uh-strayt"},
-                {word: "Delineate", definition: "Describe or portray precisely.", pronunciation: "dih-LIN-ee-ayt"},
-                {word: "Disseminate", definition: "Spread information widely.", pronunciation: "dih-SEM-ih-nayt"},
-                {word: "Elucidate", definition: "Make something clear; explain.", pronunciation: "ih-LOO-sih-dayt"},
-                {word: "Embroil", definition: "Involve deeply in an argument or difficult situation.", pronunciation: "em-BROYL"},
-                {word: "Emulate", definition: "Match or surpass, typically by imitation.", pronunciation: "EM-yoo-layt"},
-                {word: "Encroach", definition: "Gradually intrude on a person's territory or rights.", pronunciation: "en-KROHCH"},
-                {word: "Enervate", definition: "Cause to feel drained of energy; weaken.", pronunciation: "EN-er-vayt"},
-                {word: "Engender", definition: "Cause or give rise to.", pronunciation: "en-JEN-duhr"},
-                {word: "Envisage", definition: "Contemplate as a possibility or future event.", pronunciation: "en-VIZ-ij"},
-                {word: "Espouse", definition: "Adopt or support a cause or belief.", pronunciation: "ih-SPOWZ"},
-                {word: "Exacerbate", definition: "Make a problem or situation worse.", pronunciation: "ig-ZAS-uhr-bayt"},
-                {word: "Exculpate", definition: "Show or declare not guilty of wrongdoing.", pronunciation: "EKS-kuhl-payt"},
-                {word: "Exonerate", definition: "Absolve someone from blame.", pronunciation: "ig-ZON-uh-rayt"},
-                {word: "Explicate", definition: "Analyse and develop an idea in detail.", pronunciation: "EKS-plih-kayt"},
-                {word: "Facilitate", definition: "Make an action or process easier.", pronunciation: "fuh-SIL-ih-tayt"},
-                {word: "Fomenting", definition: "Instigating or stirring up trouble.", pronunciation: "foh-MEN-ting"},
-                {word: "Galvanize", definition: "Shock or excite into taking action.", pronunciation: "GAL-vuh-nyz"},
-                {word: "Gesticulate", definition: "Use gestures to emphasize one's words.", pronunciation: "jeh-STIK-yoo-layt"},
-                {word: "Impinge", definition: "Have an effect, especially a negative one.", pronunciation: "im-PINJ"},
-                {word: "Inculcate", definition: "Instil an idea by persistent instruction.", pronunciation: "IN-kuhl-kayt"},
-                {word: "Ingratiate", definition: "Bring oneself into favour by flattery.", pronunciation: "in-GRAY-shee-ayt"},
-                {word: "Instigate", definition: "Bring about or initiate an action or event.", pronunciation: "IN-stih-gayt"},
-                {word: "Inure", definition: "Accustom to something unpleasant.", pronunciation: "in-YOOR"},
-                {word: "Lambaste", definition: "Criticise harshly.", pronunciation: "lam-BAYST"},
-                {word: "Obfuscate", definition: "Render obscure or unintelligible.", pronunciation: "OB-fuh-skayt"},
-                {word: "Perpetuate", definition: "Make something continue indefinitely.", pronunciation: "pur-PECH-oo-ayt"},
-                {word: "Peruse", definition: "Read thoroughly or carefully.", pronunciation: "puh-ROOZ"},
-                {word: "Placate", definition: "Make someone less angry or hostile.", pronunciation: "PLAY-kayt"},
-                {word: "Prevaricate", definition: "Speak or act evasively.", pronunciation: "prih-VAR-ih-kayt"},
-                {word: "Proclivity", definition: "A tendency to choose or do something regularly.", pronunciation: "proh-KLIV-ih-tee"},
-                {word: "Refute", definition: "Prove a statement or theory wrong; disprove.", pronunciation: "rih-FYOOT"},
-                {word: "Reiterate", definition: "Say again for emphasis or clarity.", pronunciation: "ree-IT-uh-rayt"},
-                {word: "Renounce", definition: "Formally declare abandonment of a claim or right.", pronunciation: "rih-NOWNS"},
-                {word: "Undermine", definition: "Erode the base or foundation of something.", pronunciation: "un-duhr-MYN"},
-                {word: "Usurp", definition: "Take a position of power illegally.", pronunciation: "yoo-ZURP"},
-                {word: "Validate", definition: "Check or prove the validity of something.", pronunciation: "VAL-ih-dayt"},
-                {word: "Wane", definition: "Decrease in vigour, power, or extent; decline.", pronunciation: "WAYN"}
-            ],
-            everyday: [
-                {word: "Ace", definition: "Excellent or very good.", pronunciation: "AYS"},
-                {word: "Acumen", definition: "The ability to make good judgments quickly.", pronunciation: "AK-yoo-muhn"},
-                {word: "Affinity", definition: "A natural liking for and understanding of something.", pronunciation: "uh-FIN-ih-tee"},
-                {word: "Alacrity", definition: "Brisk and cheerful readiness.", pronunciation: "uh-LAK-rih-tee"},
-                {word: "All-nighter", definition: "Staying awake all night, typically studying or working.", pronunciation: "awl-NY-ter"},
-                {word: "Articulate", definition: "Having the ability to speak fluently and coherently.", pronunciation: "ar-TIK-yoo-luht"},
-                {word: "Austerity", definition: "Sternness or severity; extreme plainness.", pronunciation: "aw-STER-ih-tee"},
-                {word: "Blighter", definition: "A contemptible person (British informal).", pronunciation: "BLY-tuhr"},
-                {word: "Blighty", definition: "Britain or England.", pronunciation: "BLY-tee"},
-                {word: "Bloke", definition: "A man.", pronunciation: "BLOHK"},
-                {word: "Bluster", definition: "Talk loudly with little effect.", pronunciation: "BLUS-tuhr"},
-                {word: "Blustery", definition: "Characterized by strong winds.", pronunciation: "BLUS-tuh-ree"},
-                {word: "Bonkers", definition: "Crazy or mad.", pronunciation: "BON-kurz"},
-                {word: "Brevity", definition: "Concise and exact use of words.", pronunciation: "BREV-ih-tee"},
-                {word: "Candid", definition: "Truthful and straightforward; frank.", pronunciation: "KAN-did"},
-                {word: "Catharsis", definition: "The release of strong or repressed emotions.", pronunciation: "kuh-THAR-sis"},
-                {word: "Cheeky", definition: "Impudent or irreverent in an endearing way.", pronunciation: "CHEE-kee"},
-                {word: "Chuffed", definition: "Very pleased (British informal).", pronunciation: "CHUFT"},
-                {word: "Dearth", definition: "A scarcity or lack of something.", pronunciation: "DURTH"},
-                {word: "Decorum", definition: "Behaviour in keeping with good taste and propriety.", pronunciation: "dih-KOR-uhm"},
-                {word: "Dissonance", definition: "Lack of harmony; a clash.", pronunciation: "DIS-uh-nuhns"},
-                {word: "Dodgy", definition: "Dishonest or unreliable.", pronunciation: "DOJ-ee"},
-                {word: "Efficacy", definition: "The ability to produce a desired result.", pronunciation: "EF-ih-kuh-see"},
-                {word: "Elusive", definition: "Difficult to find, catch, or achieve.", pronunciation: "ih-LOO-siv"},
-                {word: "Epitome", definition: "A perfect example of a particular quality.", pronunciation: "ih-PIT-uh-mee"},
-                {word: "Faff", definition: "To waste time doing unimportant things.", pronunciation: "FAF"},
-                {word: "Fetching", definition: "Attractive.", pronunciation: "FECH-ing"},
-                {word: "Finesse", definition: "Intricate and refined delicacy.", pronunciation: "fih-NES"},
-                {word: "Fluctuate", definition: "Rise and fall irregularly.", pronunciation: "FLUK-choo-ayt"},
-                {word: "Gobsmacked", definition: "Utterly astonished (British informal).", pronunciation: "GOB-smakt"},
-                {word: "Gutted", definition: "Extremely disappointed or upset.", pronunciation: "GUT-id"},
-                {word: "Heinous", definition: "Utterly odious or wicked.", pronunciation: "HAY-nuhs"},
-                {word: "Inept", definition: "Having or showing no skill; clumsy.", pronunciation: "in-EPT"},
-                {word: "Inexorable", definition: "Impossible to stop or prevent.", pronunciation: "in-EK-suh-ruh-buhl"},
-                {word: "Jargon", definition: "Special words used by a particular profession.", pronunciation: "JAR-guhn"},
-                {word: "Knackered", definition: "Extremely tired (British informal).", pronunciation: "NAK-erd"},
-                {word: "Labyrinth", definition: "A complicated network of passages; a maze.", pronunciation: "LAB-uh-rinth"},
-                {word: "Litany", definition: "A tedious recital or repetitive series.", pronunciation: "LIT-uh-nee"},
-                {word: "Loo", definition: "A toilet.", pronunciation: "LOO"},
-                {word: "Lull", definition: "A pause in activity; calm.", pronunciation: "LUL"},
-                {word: "Mate", definition: "A friend.", pronunciation: "MAYT"},
-                {word: "Naff", definition: "Unfashionable or lacking taste.", pronunciation: "NAF"},
-                {word: "Nosh", definition: "Food.", pronunciation: "NOSH"},
-                {word: "Nothingburger", definition: "Something that turns out to be insignificant.", pronunciation: "NUTH-ing-bur-guhr"},
-                {word: "Peckish", definition: "Slightly hungry.", pronunciation: "PEK-ish"},
-                {word: "Pinny", definition: "Apron (British informal).", pronunciation: "PIN-ee"},
-                {word: "Pissed", definition: "Drunk (British); angry (American).", pronunciation: "PIST"},
-                {word: "Plonk", definition: "Cheap wine.", pronunciation: "PLONK"},
-                {word: "Poppycock", definition: "Nonsense.", pronunciation: "POP-ee-kok"},
-                {word: "Portmanteau", definition: "A word blending sounds and meanings of two others.", pronunciation: "port-MAN-toh"},
-                {word: "Quid", definition: "One pound sterling.", pronunciation: "KWID"},
-                {word: "Resilient", definition: "Able to recover quickly from difficulties.", pronunciation: "rih-ZIL-yuhnt"},
-                {word: "Sarnie", definition: "Sandwich (British informal).", pronunciation: "SAR-nee"},
-                {word: "Scally", definition: "A rogue or rascal (British, esp. Liverpool).", pronunciation: "SKAL-ee"},
-                {word: "Skint", definition: "Having little or no money.", pronunciation: "SKINT"},
-                {word: "Skittish", definition: "Excitable or easily scared.", pronunciation: "SKIT-ish"},
-                {word: "Snatched", definition: "Looking extremely good; on point (slang).", pronunciation: "SNACHT"},
-                {word: "Solace", definition: "Comfort or consolation in distress.", pronunciation: "SOL-uhs"},
-                {word: "Tenuous", definition: "Very weak or slight.", pronunciation: "TEN-yoo-uhs"},
-                {word: "Tosser", definition: "An obnoxious or contemptible person.", pronunciation: "TOS-er"},
-                {word: "Trifle", definition: "A thing of little value; a British dessert.", pronunciation: "TRY-fuhl"},
-                {word: "Voluntold", definition: "Volunteered by being told to do something.", pronunciation: "vol-uhn-TOHLD"},
-                {word: "Waffle", definition: "To speak at length in a vague manner.", pronunciation: "WOF-ul"},
-                {word: "Whinge", definition: "Complain persistently (British).", pronunciation: "WINJ"},
-                {word: "Wind up", definition: "To tease or irritate someone.", pronunciation: "WYND up"},
-                {word: "Zonked", definition: "Exhausted or asleep.", pronunciation: "ZONKT"}
-            ],
-            formal: [
-                {word: "Adjudicate", definition: "Make a formal judgment about a disputed matter.", pronunciation: "uh-JOO-dih-kayt"},
-                {word: "Ambiguous", definition: "Open to more than one interpretation.", pronunciation: "am-BIG-yoo-uhs"},
-                {word: "Ameliorate", definition: "Make something bad or unsatisfactory better.", pronunciation: "uh-MEEL-yuh-rayt"},
-                {word: "Approbation", definition: "Approval or praise.", pronunciation: "ap-ruh-BAY-shuhn"},
-                {word: "Assiduous", definition: "Showing great care and perseverance.", pronunciation: "uh-SIJ-oo-uhs"},
-                {word: "Auspicious", definition: "Conducive to success; favourable.", pronunciation: "aw-SPISH-uhs"},
-                {word: "Autonomous", definition: "Having the freedom to govern itself.", pronunciation: "aw-TON-uh-muhs"},
-                {word: "Bellwether", definition: "An indicator or predictor of something.", pronunciation: "BEL-weth-uhr"},
-                {word: "Circumspect", definition: "Wary and unwilling to take risks.", pronunciation: "SUR-kuhm-spekt"},
-                {word: "Comport", definition: "Conduct oneself; behave.", pronunciation: "kuhm-PORT"},
-                {word: "Conflagration", definition: "An extensive destructive fire.", pronunciation: "kon-fluh-GRAY-shuhn"},
-                {word: "Contrite", definition: "Feeling or expressing remorse.", pronunciation: "KON-tryt"},
-                {word: "Corpulent", definition: "Fat (of a person).", pronunciation: "KOR-pyoo-luhnt"},
-                {word: "Deference", definition: "Humble submission and respect.", pronunciation: "DEF-uh-ruhns"},
-                {word: "Derision", definition: "Contemptuous ridicule or mockery.", pronunciation: "dih-RIZH-uhn"},
-                {word: "Discern", definition: "Perceive or recognize something.", pronunciation: "dih-SURN"},
-                {word: "Disparate", definition: "Essentially different in kind.", pronunciation: "DIS-puh-ruht"},
-                {word: "Efficacious", definition: "Successful in producing a desired result.", pronunciation: "ef-ih-KAY-shuhs"},
-                {word: "Emolument", definition: "A salary or fee from employment.", pronunciation: "ih-MOL-yoo-muhnt"},
-                {word: "Expedient", definition: "Convenient and practical; advantageous.", pronunciation: "ik-SPEE-dee-uhnt"},
-                {word: "Flummoxed", definition: "Bewildered or perplexed.", pronunciation: "FLUM-ukst"},
-                {word: "Incumbent", definition: "Necessary as a duty; holder of an office.", pronunciation: "in-KUM-buhnt"},
-                {word: "Incontrovertible", definition: "Not able to be denied or disputed.", pronunciation: "in-kon-truh-VUR-tih-buhl"},
-                {word: "Insidious", definition: "Proceeding gradually with harmful effects.", pronunciation: "in-SID-ee-uhs"},
-                {word: "Mitigate", definition: "Make less severe or serious.", pronunciation: "MIT-ih-gayt"},
-                {word: "Opprobrium", definition: "Harsh criticism or censure.", pronunciation: "uh-PROH-bree-uhm"},
-                {word: "Perfunctory", definition: "Done routinely with little interest or care.", pronunciation: "puhr-FUNK-tuh-ree"},
-                {word: "Pernicious", definition: "Having a harmful effect, especially gradually.", pronunciation: "pur-NISH-uhs"},
-                {word: "Promulgate", definition: "Promote or make widely known.", pronunciation: "PROM-uhl-gayt"},
-                {word: "Propriety", definition: "The state of being correct in behaviour.", pronunciation: "pruh-PRY-ih-tee"},
-                {word: "Prosaic", definition: "Having the style of prose; lacking poetry.", pronunciation: "proh-ZAY-ik"},
-                {word: "Remuneration", definition: "Money paid for work or a service.", pronunciation: "rih-myoo-nuh-RAY-shuhn"},
-                {word: "Reticent", definition: "Not revealing one's thoughts readily.", pronunciation: "RET-ih-suhnt"},
-                {word: "Retrenchment", definition: "Reduction of costs or spending.", pronunciation: "rih-TRENCH-muhnt"},
-                {word: "Salient", definition: "Most noticeable or important.", pronunciation: "SAY-lee-uhnt"},
-                {word: "Secondment", definition: "Temporary transfer to another position.", pronunciation: "sih-KOND-muhnt"},
-                {word: "Stipulate", definition: "Demand or specify as part of an agreement.", pronunciation: "STIP-yoo-layt"},
-                {word: "Substantiate", definition: "Provide evidence to support a claim.", pronunciation: "suhb-STAN-shee-ayt"},
-                {word: "Sycophant", definition: "A person who flatters to gain advantage.", pronunciation: "SIK-uh-fant"},
-                {word: "Unilateral", definition: "Performed by only one person or group.", pronunciation: "yoo-nih-LAT-er-uhl"},
-                {word: "Unprecedented", definition: "Never done or known before.", pronunciation: "un-PRES-ih-den-tid"},
-                {word: "Verbatim", definition: "In exactly the same words as originally.", pronunciation: "vur-BAY-tim"},
-                {word: "Zealous", definition: "Having or showing zeal.", pronunciation: "ZEL-uhs"}
-            ],
-            literary: [
-                {word: "Allegory", definition: "A story with a hidden meaning.", pronunciation: "AL-eh-gor-ee"},
-                {word: "Alliteration", definition: "Repetition of the same sound at the beginning of words.", pronunciation: "uh-lit-er-AY-shuhn"},
-                {word: "Allusion", definition: "An indirect reference.", pronunciation: "uh-LOO-zhuhn"},
-                {word: "Analogy", definition: "A comparison for explanation or clarification.", pronunciation: "uh-NAL-uh-jee"},
-                {word: "Anaphora", definition: "Repetition of a word at the beginning of clauses.", pronunciation: "uh-NAF-uh-ruh"},
-                {word: "Antithesis", definition: "A contrast or opposition of ideas.", pronunciation: "an-TITH-eh-sis"},
-                {word: "Aphorism", definition: "A pithy observation containing a general truth.", pronunciation: "AF-uh-riz-uhm"},
-                {word: "Apostrophe", definition: "Punctuation mark; also, a rhetorical address.", pronunciation: "uh-POS-truh-fee"},
-                {word: "Archetype", definition: "A very typical example of a certain type.", pronunciation: "AR-kih-typ"},
-                {word: "Assonance", definition: "Repetition of vowel sounds in non-rhyming words.", pronunciation: "AS-uh-nuhns"},
-                {word: "Cliché", definition: "An overused phrase lacking originality.", pronunciation: "klee-SHAY"},
-                {word: "Colloquialism", definition: "A word or phrase used in ordinary conversation.", pronunciation: "kuh-LOH-kwee-uh-liz-uhm"},
-                {word: "Concision", definition: "The quality of being concise; brevity.", pronunciation: "kuhn-SIZH-uhn"},
-                {word: "Connotation", definition: "An idea or feeling a word invokes beyond its meaning.", pronunciation: "kon-uh-TAY-shuhn"},
-                {word: "Denotation", definition: "The literal or primary meaning of a word.", pronunciation: "dee-noh-TAY-shuhn"},
-                {word: "Diction", definition: "The choice and use of words in speech or writing.", pronunciation: "DIK-shuhn"},
-                {word: "Didactic", definition: "Intended to teach or instruct.", pronunciation: "dy-DAK-tik"},
-                {word: "Elegy", definition: "A poem of serious reflection, typically a lament.", pronunciation: "EL-eh-jee"},
-                {word: "Epigram", definition: "A pithy saying expressing an idea cleverly.", pronunciation: "EP-ih-gram"},
-                {word: "Eponymous", definition: "Giving their name to something.", pronunciation: "ih-PON-ih-muhs"},
-                {word: "Euphemism", definition: "A mild word substituted for a harsh one.", pronunciation: "YOO-fuh-miz-um"},
-                {word: "Evocative", definition: "Bringing strong images or feelings to mind.", pronunciation: "ih-VOK-uh-tiv"},
-                {word: "Hyperbole", definition: "Exaggerated statements not meant literally.", pronunciation: "hy-PUR-buh-lee"},
-                {word: "Idiom", definition: "A group of words with a meaning not deducible from individual words.", pronunciation: "ID-ee-uhm"},
-                {word: "Irony", definition: "Expression of meaning by using opposite language.", pronunciation: "EYE-ruh-nee"},
-                {word: "Juxtaposition", definition: "Placing two things together for contrasting effect.", pronunciation: "juks-tuh-puh-ZISH-uhn"},
-                {word: "Metaphor", definition: "A figure of speech comparing unlike things.", pronunciation: "MET-uh-for"},
-                {word: "Motif", definition: "A recurring theme or element.", pronunciation: "moh-TEEF"},
-                {word: "Onomatopoeia", definition: "Words formed from sounds associated with what they name.", pronunciation: "on-uh-mat-uh-PEE-uh"},
-                {word: "Oxymoron", definition: "A figure of speech with contradictory terms.", pronunciation: "ok-see-MOR-on"},
-                {word: "Pejorative", definition: "Expressing contempt or disapproval.", pronunciation: "pih-JOR-uh-tiv"},
-                {word: "Personification", definition: "Attributing human characteristics to non-human things.", pronunciation: "pur-son-ih-fih-KAY-shuhn"},
-                {word: "Prose", definition: "Written or spoken language without metrical structure.", pronunciation: "PROHZ"},
-                {word: "Simile", definition: "A comparison using \"like\" or \"as\".", pronunciation: "SIM-ih-lee"},
-                {word: "Soliloquy", definition: "An act of speaking one's thoughts aloud when alone.", pronunciation: "suh-LIL-uh-kwee"},
-                {word: "Syntax", definition: "The arrangement of words and phrases in sentences.", pronunciation: "SIN-taks"},
-                {word: "Theme", definition: "The subject of a piece of writing; a topic.", pronunciation: "THEEM"},
-                {word: "Trite", definition: "Overused and lacking originality.", pronunciation: "TRYT"},
-                {word: "Trope", definition: "A figurative or metaphorical use of a word.", pronunciation: "TROHP"},
-                {word: "Understatement", definition: "Presenting something as smaller or less important.", pronunciation: "UN-duhr-stayt-muhnt"},
-                {word: "Vernacular", definition: "The language spoken by ordinary people.", pronunciation: "vur-NAK-yoo-luhr"},
-                {word: "Verisimilitude", definition: "The appearance of being true or real.", pronunciation: "ver-ih-sih-MIL-ih-tood"},
-                {word: "Vignette", definition: "A brief evocative description or episode.", pronunciation: "vin-YET"}
-            ],
-            science: [
-                {word: "Algorithm", definition: "A process or set of rules in calculations.", pronunciation: "AL-guh-rith-um"},
-                {word: "Anomaly", definition: "Something that deviates from the standard.", pronunciation: "uh-NOM-uh-lee"},
-                {word: "Catalyst", definition: "A substance that increases the rate of a reaction.", pronunciation: "KAT-uh-list"},
-                {word: "Cognition", definition: "The mental action of acquiring knowledge.", pronunciation: "kog-NISH-uhn"},
-                {word: "Ecosystem", definition: "A biological community of interacting organisms.", pronunciation: "EE-ko-sis-tum"},
-                {word: "Empirical", definition: "Based on observation or experience.", pronunciation: "em-PIR-ih-kul"},
-                {word: "Entropy", definition: "The degree of disorder in a system.", pronunciation: "EN-troh-pee"},
-                {word: "Hypothesis", definition: "A proposed explanation for investigation.", pronunciation: "hy-POTH-uh-sis"},
-                {word: "Isotope", definition: "Variants of a chemical element.", pronunciation: "EYE-so-tope"},
-                {word: "Metamorphosis", definition: "A change into a completely different form.", pronunciation: "met-uh-MOR-fuh-sis"},
-                {word: "Osmosis", definition: "Gradual assimilation of ideas or knowledge.", pronunciation: "oz-MOH-sis"},
-                {word: "Paradigm", definition: "A typical example or model.", pronunciation: "PAR-uh-dym"},
-                {word: "Photosynthesis", definition: "The process by which plants use sunlight.", pronunciation: "foh-toh-SIN-thuh-sis"},
-                {word: "Quantum", definition: "A discrete quantity of energy.", pronunciation: "KWON-tum"},
-                {word: "Symbiosis", definition: "Interaction between organisms to mutual advantage.", pronunciation: "sim-by-OH-sis"},
-                {word: "Taxonomy", definition: "The classification of organisms.", pronunciation: "tak-SON-uh-mee"},
-                {word: "Thermodynamics", definition: "The study of heat and energy relations.", pronunciation: "ther-moh-dy-NAM-iks"},
-                {word: "Kinetics", definition: "The study of rates of reactions.", pronunciation: "kih-NET-iks"},
-                {word: "Nanotechnology", definition: "Technology dealing with dimensions under 100 nanometres.", pronunciation: "nan-oh-tek-NOL-uh-jee"},
-                {word: "Serology", definition: "The study of blood serum.", pronunciation: "sih-ROL-uh-jee"},
-                {word: "Viscosity", definition: "The state of being thick and semi-fluid.", pronunciation: "vis-KOS-ih-tee"}
-            ],
-            finance: [
-                {word: "Accrual", definition: "Accumulation over time, especially payments.", pronunciation: "uh-KROO-ul"},
-                {word: "Amortisation", definition: "Gradually writing off an asset's cost.", pronunciation: "uh-MOR-ti-zay-shun"},
-                {word: "Arbitrage", definition: "Buying and selling to profit from price differences.", pronunciation: "AR-bih-trahzh"},
-                {word: "Asset", definition: "A useful or valuable thing or person; property owned.", pronunciation: "AS-et"},
-                {word: "Bear market", definition: "A market with falling prices.", pronunciation: "bair MAR-kit"},
-                {word: "Bull market", definition: "A market with rising prices.", pronunciation: "bul MAR-kit"},
-                {word: "Capital", definition: "Wealth in the form of money or assets.", pronunciation: "KAP-ih-tuhl"},
-                {word: "Collateral", definition: "Something pledged as security for a loan.", pronunciation: "kuh-LAT-er-ul"},
-                {word: "Consolidation", definition: "Combining things into a coherent whole.", pronunciation: "kon-sol-ih-DAY-shun"},
-                {word: "Dividend", definition: "Money paid to shareholders from profits.", pronunciation: "DIV-ih-dend"},
-                {word: "Equity", definition: "The value of shares; fairness.", pronunciation: "EK-wi-tee"},
-                {word: "Fiscal", definition: "Relating to government revenue and taxes.", pronunciation: "FIS-kul"},
-                {word: "Hedge", definition: "Protect oneself against loss on a bet or investment.", pronunciation: "HEJ"},
-                {word: "Insolvency", definition: "Inability to pay debts.", pronunciation: "in-SOL-ven-see"},
-                {word: "Leverage", definition: "Use of borrowed capital for investment.", pronunciation: "LEV-uh-rij"},
-                {word: "Liquidity", definition: "Availability of liquid assets.", pronunciation: "lih-KWID-ih-tee"},
-                {word: "Margin", definition: "The difference between cost and selling price; also collateral deposited with a broker.", pronunciation: "MAR-jin"},
-                {word: "Portfolio", definition: "A range of investments.", pronunciation: "port-FOH-lee-oh"},
-                {word: "Prorate", definition: "Allocate proportionally.", pronunciation: "proh-RAYT"},
-                {word: "Revenue", definition: "Income of a substantial nature.", pronunciation: "REV-en-yoo"},
-                {word: "ROI", definition: "Return on investment.", pronunciation: "R-O-I"},
-                {word: "Securities", definition: "Financial instruments that hold monetary value.", pronunciation: "sih-KYOOR-ih-teez"},
-                {word: "Solvency", definition: "The ability to meet long-term financial obligations.", pronunciation: "SOL-vuhn-see"},
-                {word: "Subsidiary", definition: "A company controlled by a parent company.", pronunciation: "suhb-SID-ee-er-ee"},
-                {word: "Stagflation", definition: "High inflation with high unemployment.", pronunciation: "stag-FLAY-shun"},
-                {word: "Valuation", definition: "An estimation of worth.", pronunciation: "val-yoo-AY-shun"},
-                {word: "Volatility", definition: "Liability to change rapidly.", pronunciation: "vol-uh-TIL-ih-tee"}
-            ],
-            legal: [
-                {word: "Acquittal", definition: "A judgment that a person is not guilty.", pronunciation: "uh-KWIT-ul"},
-                {word: "Affidavit", definition: "A written statement confirmed by oath.", pronunciation: "af-ih-DAY-vit"},
-                {word: "Alibi", definition: "A claim of being elsewhere when an act occurred.", pronunciation: "AL-ih-by"},
-                {word: "Arbitration", definition: "Using an arbitrator to settle a dispute.", pronunciation: "ar-bih-TRAY-shun"},
-                {word: "Collusion", definition: "Secret cooperation to deceive others.", pronunciation: "kuh-LOO-zhuhn"},
-                {word: "Caveat", definition: "A warning or proviso of specific conditions.", pronunciation: "KAV-ee-at"},
-                {word: "Defamation", definition: "Damaging someone's reputation.", pronunciation: "def-uh-MAY-shun"},
-                {word: "Deposition", definition: "The process of giving sworn evidence.", pronunciation: "dep-uh-ZISH-uhn"},
-                {word: "Due diligence", definition: "Comprehensive appraisal of a business.", pronunciation: "dyoo DIL-uh-jens"},
-                {word: "Encumbrancer", definition: "One who holds a legal claim on property.", pronunciation: "en-KUM-bruhn-suhr"},
-                {word: "Indictment", definition: "A formal charge of a serious crime.", pronunciation: "in-DYT-ment"},
-                {word: "Injunction", definition: "An authoritative warning or order.", pronunciation: "in-JUNK-shuhn"},
-                {word: "Jurisprudence", definition: "The theory or philosophy of law.", pronunciation: "joor-is-PROO-dens"},
-                {word: "Litigant", definition: "A person involved in a lawsuit.", pronunciation: "LIT-ih-guhnt"},
-                {word: "Litigation", definition: "The process of taking legal action.", pronunciation: "lit-ih-GAY-shuhn"},
-                {word: "Perjury", definition: "Willfully telling an untruth in court.", pronunciation: "PUR-juh-ree"},
-                {word: "Plaintiff", definition: "A person who brings a case to court.", pronunciation: "PLAYN-tif"},
-                {word: "Precedent", definition: "An earlier example to be considered.", pronunciation: "PREH-sih-dent"},
-                {word: "Prosecution", definition: "Conducting legal proceedings.", pronunciation: "pros-uh-KYOO-shuhn"},
-                {word: "Subpoena", definition: "A writ ordering a person to attend court.", pronunciation: "suh-PEE-nuh"},
-                {word: "Tort", definition: "A wrongful act leading to civil liability.", pronunciation: "TORT"},
-                {word: "Tribunal", definition: "A body established to settle disputes.", pronunciation: "try-BYOO-nul"},
-                {word: "Verdict", definition: "A decision in a legal case.", pronunciation: "VUR-dikt"},
-                {word: "Writ", definition: "A written legal command.", pronunciation: "RIT"}
-            ],
-            medical: [
-                {word: "Antibiotic", definition: "A medicine that inhibits microorganisms.", pronunciation: "an-ti-by-OT-ik"},
-                {word: "Antibody", definition: "A blood protein countering antigens.", pronunciation: "AN-ti-bod-ee"},
-                {word: "Biopsy", definition: "Examination of tissue from a living body.", pronunciation: "BY-op-see"},
-                {word: "Cardiology", definition: "Study of heart diseases.", pronunciation: "kar-dee-OL-uh-jee"},
-                {word: "Dermatology", definition: "Study of skin disorders.", pronunciation: "dur-muh-TOL-uh-jee"},
-                {word: "Diagnosis", definition: "Identification of an illness.", pronunciation: "dy-uhg-NOH-sis"},
-                {word: "Epidemiology", definition: "Study of disease distribution and control.", pronunciation: "ep-ih-dee-mee-OL-uh-jee"},
-                {word: "Haemoglobin", definition: "Red protein transporting oxygen in blood.", pronunciation: "HEE-muh-gloh-bin"},
-                {word: "Immunology", definition: "Study of immunity.", pronunciation: "im-yuh-NOL-uh-jee"},
-                {word: "Neurology", definition: "Study of the nervous system.", pronunciation: "nyoo-ROL-uh-jee"},
-                {word: "Oncology", definition: "Study and treatment of tumours.", pronunciation: "on-KOL-uh-jee"},
-                {word: "Pathology", definition: "Science of disease causes and effects.", pronunciation: "puh-THOL-uh-jee"},
-                {word: "Pharmacology", definition: "Study of drug effects.", pronunciation: "far-muh-KOL-uh-jee"},
-                {word: "Physiology", definition: "Study of organism functions.", pronunciation: "fiz-ee-OL-uh-jee"},
-                {word: "Prophylaxis", definition: "Action taken to prevent disease.", pronunciation: "proh-fih-LAK-sis"},
-                {word: "Radiology", definition: "Science of X-rays and radiation.", pronunciation: "ray-dee-OL-uh-jee"},
-                {word: "Symptom", definition: "A feature indicating disease.", pronunciation: "SIMP-tum"},
-                {word: "Toxicology", definition: "Study of poisons.", pronunciation: "tok-sih-KOL-uh-jee"},
-                {word: "Vaccine", definition: "Substance providing immunity.", pronunciation: "VAK-seen"},
-                {word: "Virology", definition: "Study of viruses.", pronunciation: "vy-ROL-uh-jee"}
-            ],
-            emotions: [
-                {word: "Ambivalence", definition: "Having mixed feelings about something.", pronunciation: "am-BIV-uh-lens"},
-                {word: "Anguish", definition: "Severe mental or physical pain.", pronunciation: "ANG-gwish"},
-                {word: "Anticipation", definition: "Expectation or prediction.", pronunciation: "an-tis-uh-PAY-shun"},
-                {word: "Apathy", definition: "Lack of interest or concern.", pronunciation: "AP-uh-thee"},
-                {word: "Apprehension", definition: "Anxiety about something that may happen.", pronunciation: "ap-rih-HEN-shun"},
-                {word: "Awe", definition: "Reverential respect mixed with fear.", pronunciation: "AW"},
-                {word: "Compunction", definition: "Feelings of guilt or moral scruple.", pronunciation: "kuhm-PUNK-shun"},
-                {word: "Contentment", definition: "A state of happiness and satisfaction.", pronunciation: "kuhn-TENT-ment"},
-                {word: "Contrition", definition: "Feeling remorseful and penitent.", pronunciation: "kuhn-TRISH-uhn"},
-                {word: "Despondency", definition: "Low spirits from loss of hope.", pronunciation: "dih-SPON-den-see"},
-                {word: "Discomfiture", definition: "A feeling of unease or embarrassment.", pronunciation: "dis-KUM-fih-chur"},
-                {word: "Euphoria", definition: "Intense excitement and happiness.", pronunciation: "yoo-FOR-ee-uh"},
-                {word: "Exasperation", definition: "Intense irritation or annoyance.", pronunciation: "ig-ZAS-per-AY-shuhn"},
-                {word: "Foreboding", definition: "A feeling that something bad will happen.", pronunciation: "for-BOH-ding"},
-                {word: "Gratification", definition: "Pleasure from satisfying a desire.", pronunciation: "grat-ih-fih-KAY-shun"},
-                {word: "Listlessness", definition: "Lack of energy or enthusiasm.", pronunciation: "LIST-lis-nis"},
-                {word: "Melancholy", definition: "A deep, long-lasting sadness.", pronunciation: "MEL-uhn-kol-ee"},
-                {word: "Misgiving", definition: "A feeling of doubt or apprehension.", pronunciation: "mis-GIV-ing"},
-                {word: "Nostalgia", definition: "Sentimental longing for the past.", pronunciation: "no-STAL-juh"},
-                {word: "Resentment", definition: "Bitter indignation at unfair treatment.", pronunciation: "rih-ZENT-ment"},
-                {word: "Serenity", definition: "The state of being calm and peaceful.", pronunciation: "suh-REN-ih-tee"},
-                {word: "Solace", definition: "Comfort in distress or sadness.", pronunciation: "SOL-is"},
-                {word: "Trepidation", definition: "Fear about something that may happen.", pronunciation: "trep-ih-DAY-shun"},
-                {word: "Zeal", definition: "Great energy or enthusiasm.", pronunciation: "ZEEL"}
-            ],
-            academic: [
-                {word: "Academia", definition: "The environment of research and scholarship.", pronunciation: "ak-uh-DEE-mee-uh"},
-                {word: "Accreditation", definition: "Certification of competency.", pronunciation: "uh-kred-ih-TAY-shun"},
-                {word: "Bibliography", definition: "A list of books referred to in a work.", pronunciation: "bib-lee-OG-ruh-fee"},
-                {word: "Curriculum", definition: "Subjects in a course of study.", pronunciation: "kuh-RIK-yoo-lum"},
-                {word: "Dissertation", definition: "A long essay for a degree.", pronunciation: "dis-er-TAY-shun"},
-                {word: "Epistemology", definition: "The theory of knowledge.", pronunciation: "eh-pis-tuh-MOL-uh-jee"},
-                {word: "Pedagogy", definition: "The method and practice of teaching.", pronunciation: "PED-uh-goh-jee"},
-                {word: "Plagiarism", definition: "Passing off others' work as one's own.", pronunciation: "PLAY-juh-riz-um"},
-                {word: "Rote", definition: "Mechanical or habitual repetition.", pronunciation: "ROHT"},
-                {word: "Scholarship", definition: "Academic study or achievement.", pronunciation: "SKOL-er-ship"},
-                {word: "Syllabus", definition: "An outline of subjects in a course.", pronunciation: "SIL-uh-bus"},
-                {word: "Thesis", definition: "A statement to be maintained or proved.", pronunciation: "THEE-sis"},
-                {word: "Tutorial", definition: "Instruction to an individual or small group.", pronunciation: "too-TOR-ee-ul"},
-                {word: "Vocational", definition: "Relating to an occupation.", pronunciation: "voh-KAY-shuh-nul"},
-                {word: "Workshop", definition: "A meeting for discussion and activity on a particular subject.", pronunciation: "WURK-shop"}
-            ],
-            miscellaneous: [
-                {word: "Aesthetic", definition: "Concerned with beauty.", pronunciation: "es-THET-ik"},
-                {word: "Arbitrary", definition: "Based on random choice, not reason.", pronunciation: "AR-bih-trer-ee"},
-                {word: "Befuddled", definition: "Unable to think clearly; confused.", pronunciation: "bih-FUD-uhld"},
-                {word: "Beleaguered", definition: "Beset by problems.", pronunciation: "bih-LEE-guhrd"},
-                {word: "Boisterous", definition: "Noisy, energetic, and cheerful.", pronunciation: "BOY-stuh-ruhs"},
-                {word: "Conundrum", definition: "A confusing problem or question.", pronunciation: "kuh-NUN-drum"},
-                {word: "Enigma", definition: "A mysterious person or thing.", pronunciation: "uh-NIG-muh"},
-                {word: "Felicity", definition: "Intense happiness.", pronunciation: "fih-LIS-ih-tee"},
-                {word: "Harbinger", definition: "Something announcing an approach.", pronunciation: "HAR-bin-juhr"},
-                {word: "Incorrigible", definition: "Not able to be corrected or reformed.", pronunciation: "in-KOR-ij-uh-bul"},
-                {word: "Ineffable", definition: "Too great to be expressed in words.", pronunciation: "in-EF-uh-bul"},
-                {word: "Insatiable", definition: "Impossible to satisfy.", pronunciation: "in-SAY-shuh-bul"},
-                {word: "Lethargy", definition: "A lack of energy and enthusiasm.", pronunciation: "LETH-er-jee"},
-                {word: "Linchpin", definition: "A person or thing vital to an enterprise.", pronunciation: "LINCH-pin"},
-                {word: "Nonplussed", definition: "Surprised and confused.", pronunciation: "non-PLUST"},
-                {word: "Peculiar", definition: "Strange or odd; distinctive.", pronunciation: "pih-KYOO-lee-uhr"},
-                {word: "Quiescent", definition: "In a state of inactivity or dormancy.", pronunciation: "kwee-ES-uhnt"},
-                {word: "Quixotic", definition: "Exceedingly idealistic; unrealistic.", pronunciation: "kwik-SOT-ik"},
-                {word: "Quintessential", definition: "The most perfect example.", pronunciation: "kwin-tuh-SEN-shul"},
-                {word: "Unfathomable", definition: "Incapable of being fully understood.", pronunciation: "un-FATH-uh-muh-bul"},
-                {word: "Utopia", definition: "An imagined perfect place.", pronunciation: "yoo-TOH-pee-uh"},
-                {word: "Zenith", definition: "The highest point; the peak.", pronunciation: "ZEN-ith"}
-            ]
-        };
-
-        const wordSynonyms = {"Amicable":"Friendly","Benevolent":"Kind","Coherent":"Clear","Commensurate":"Proportional","Commendable":"Praiseworthy","Congenial":"Pleasant","Conscientious":"Careful","Convivial":"Sociable","Courageous":"Brave","Diligent":"Hardworking","Eloquent":"Articulate","Empathetic":"Compassionate","Erudite":"Scholarly","Ethical":"Moral","Exemplary":"Outstanding","Fastidious":"Meticulous","Fortuitous":"Lucky","Generous":"Giving","Gregarious":"Sociable","Humble":"Modest","Impartial":"Fair","Indefatigable":"Tireless","Inimitable":"Unique","Innovative":"Creative","Judicious":"Wise","Magnanimous":"Generous","Meticulous":"Precise","Munificent":"Generous","Objective":"Unbiased","Optimistic":"Hopeful","Perspicacious":"Insightful","Philanthropic":"Charitable","Pragmatic":"Practical","Prudent":"Cautious","Sagacious":"Wise","Scrupulous":"Honest","Stalwart":"Loyal","Steadfast":"Loyal","Tenacious":"Persistent","Trustworthy":"Reliable","Venerable":"Respected","Veracious":"Truthful","Virtuous":"Righteous","Aberrant":"Abnormal","Abrasive":"Harsh","Aloof":"Distant","Apathetic":"Indifferent","Arrogant":"Proud","Avaricious":"Greedy","Bellicose":"Hostile","Belligerent":"Aggressive","Cantankerous":"Grumpy","Capricious":"Unpredictable","Conceited":"Arrogant","Conniving":"Scheming","Curmudgeonly":"Grumpy","Dastardly":"Cowardly","Deceitful":"Dishonest","Derisive":"Mocking","Dogmatic":"Rigid","Duplicitous":"Dishonest","Egocentric":"Selfish","Fallacious":"False","Glib":"Superficial","Haughty":"Arrogant","Hubristic":"Arrogant","Hypocritical":"Insincere","Imperious":"Domineering","Impetuous":"Rash","Indolent":"Lazy","Insolent":"Disrespectful","Malevolent":"Evil","Mendacious":"Dishonest","Miserly":"Stingy","Narcissistic":"Selfish","Nefarious":"Wicked","Obsequious":"Subservient","Obstinate":"Stubborn","Obtrusive":"Intrusive","Ostentatious":"Showy","Parsimonious":"Stingy","Pedantic":"Nitpicky","Petulant":"Whiny","Pompous":"Arrogant","Pretentious":"Affected","Pugnacious":"Aggressive","Quarrelsome":"Argumentative","Querulous":"Complaining","Rapacious":"Greedy","Recalcitrant":"Defiant","Sanctimonious":"Self-righteous","Sardonic":"Mocking","Slovenly":"Messy","Surreptitious":"Sneaky","Truculent":"Aggressive","Uncouth":"Rude","Unscrupulous":"Dishonest","Vacuous":"Empty","Vindictive":"Vengeful","Adamant":"Firm","Alluring":"Attractive","Ardent":"Passionate","Baleful":"Sinister","Cacophony":"Discord","Chaotic":"Disorderly","Clandestine":"Secret","Cogent":"Compelling","Congruent":"Matching","Convoluted":"Complex","Cornucopia":"Abundance","Cryptic":"Mysterious","Decorous":"Proper","Discombobulated":"Confused","Ebullient":"Enthusiastic","Effervescent":"Bubbly","Enigmatic":"Mysterious","Ephemeral":"Temporary","Ethereal":"Delicate","Euphoric":"Joyful","Florid":"Ornate","Furtive":"Sneaky","Garrulous":"Talkative","Haphazard":"Random","Immaculate":"Clean","Impervious":"Resistant","Incongruous":"Inconsistent","Inscrutable":"Mysterious","Jocular":"Humorous","Laconic":"Brief","Loquacious":"Talkative","Luminous":"Bright","Mercurial":"Unpredictable","Nebulous":"Vague","Opulent":"Luxurious","Palpable":"Tangible","Penurious":"Poor","Placid":"Calm","Precarious":"Unstable","Pristine":"Unspoiled","Quaint":"Charming","Resplendent":"Brilliant","Scintillating":"Sparkling","Serendipitous":"Fortunate","Somnolent":"Sleepy","Stoic":"Calm","Succinct":"Concise","Superfluous":"Excessive","Tawdry":"Tacky","Tempestuous":"Turbulent","Torpid":"Sluggish","Ubiquitous":"Everywhere","Undulating":"Wavy","Vivacious":"Lively","Volatile":"Unstable","Altruism":"Selflessness","Ambiguity":"Uncertainty","Autonomy":"Independence","Camaraderie":"Friendship","Elation":"Joy","Empathy":"Understanding","Ennui":"Boredom","Epiphany":"Revelation","Equanimity":"Calmness","Fallacy":"Error","Fortitude":"Courage","Hegemony":"Dominance","Hubris":"Pride","Idiosyncrasy":"Quirk","Infamy":"Notoriety","Insouciance":"Indifference","Introspection":"Reflection","Levity":"Lightness","Malaise":"Unease","Nuance":"Subtlety","Optimism":"Hopefulness","Paradox":"Contradiction","Perseverance":"Persistence","Pessimism":"Hopelessness","Piety":"Devotion","Pragmatism":"Practicality","Resilience":"Toughness","Reverence":"Respect","Serendipity":"Chance","Synergy":"Cooperation","Temerity":"Audacity","Tranquility":"Peacefulness","Veracity":"Truthfulness","Abdicate":"Renounce","Acquiesce":"Agree","Admonish":"Scold","Advocate":"Support","Belittle":"Diminish","Capitulate":"Surrender","Coalesce":"Combine","Coerce":"Force","Cogitate":"Think","Condone":"Forgive","Conflate":"Merge","Corroborate":"Confirm","Decry":"Criticize","Delineate":"Describe","Disseminate":"Spread","Elucidate":"Explain","Emulate":"Imitate","Encroach":"Intrude","Enervate":"Weaken","Espouse":"Adopt","Exacerbate":"Worsen","Exonerate":"Absolve","Facilitate":"Enable","Galvanize":"Stimulate","Instigate":"Provoke","Lambaste":"Criticize","Obfuscate":"Obscure","Perpetuate":"Continue","Peruse":"Read","Placate":"Appease","Refute":"Disprove","Reiterate":"Repeat","Renounce":"Reject","Undermine":"Weaken","Usurp":"Seize","Validate":"Confirm","Wane":"Decline","Acumen":"Insight","Affinity":"Liking","Alacrity":"Eagerness","Candid":"Frank","Chuffed":"Pleased","Dearth":"Scarcity","Decorum":"Propriety","Dissonance":"Discord","Efficacy":"Effectiveness","Elusive":"Evasive","Epitome":"Embodiment","Fetching":"Attractive","Finesse":"Elegance","Fluctuate":"Vary","Heinous":"Atrocious","Inept":"Clumsy","Inexorable":"Inevitable","Labyrinth":"Maze","Poppycock":"Nonsense","Resilient":"Flexible","Solace":"Comfort","Tenuous":"Weak","Waffle":"Ramble","Whinge":"Complain","Adjudicate":"Judge","Ambiguous":"Unclear","Ameliorate":"Improve","Approbation":"Approval","Assiduous":"Diligent","Auspicious":"Favorable","Autonomous":"Independent","Circumspect":"Cautious","Contrite":"Remorseful","Corpulent":"Obese","Deference":"Respect","Derision":"Mockery","Discern":"Perceive","Disparate":"Different","Efficacious":"Effective","Expedient":"Practical","Incontrovertible":"Indisputable","Insidious":"Treacherous","Mitigate":"Ease","Perfunctory":"Superficial","Pernicious":"Harmful","Promulgate":"Announce","Prosaic":"Dull","Reticent":"Reserved","Salient":"Prominent","Stipulate":"Specify","Substantiate":"Prove","Sycophant":"Flatterer","Unprecedented":"Novel","Verbatim":"Exactly","Zealous":"Enthusiastic","Allegory":"Parable","Allusion":"Reference","Analogy":"Comparison","Antithesis":"Opposite","Aphorism":"Saying","Archetype":"Prototype","Euphemism":"Substitute","Evocative":"Suggestive","Hyperbole":"Exaggeration","Idiom":"Expression","Irony":"Sarcasm","Metaphor":"Comparison","Oxymoron":"Contradiction","Pejorative":"Disparaging","Simile":"Comparison","Trite":"Hackneyed","Vernacular":"Dialect","Anomaly":"Abnormality","Catalyst":"Agent","Empirical":"Observable","Entropy":"Disorder","Hypothesis":"Theory","Metamorphosis":"Transformation","Taxonomy":"Classification","Ambivalence":"Uncertainty","Anguish":"Suffering","Apathy":"Indifference","Apprehension":"Dread","Awe":"Wonder","Contentment":"Satisfaction","Contrition":"Remorse","Despondency":"Hopelessness","Euphoria":"Elation","Exasperation":"Frustration","Foreboding":"Dread","Gratification":"Pleasure","Melancholy":"Sadness","Misgiving":"Doubt","Nostalgia":"Longing","Resentment":"Bitterness","Serenity":"Tranquility","Trepidation":"Fear","Zeal":"Enthusiasm","Pedagogy":"Teaching","Plagiarism":"Copying","Befuddled":"Confused","Beleaguered":"Besieged","Boisterous":"Loud","Conundrum":"Puzzle","Enigma":"Mystery","Felicity":"Happiness","Harbinger":"Herald","Ineffable":"Indescribable","Insatiable":"Greedy","Lethargy":"Sluggishness","Peculiar":"Strange","Quiescent":"Inactive","Quixotic":"Idealistic","Quintessential":"Typical","Unfathomable":"Incomprehensible","Utopia":"Paradise","Zenith":"Peak"};
-
-        const wordAntonyms = {"Amicable":"Hostile","Benevolent":"Malevolent","Coherent":"Incoherent","Commensurate":"Disproportionate","Commendable":"Contemptible","Conscientious":"Negligent","Convivial":"Unsociable","Courageous":"Cowardly","Diligent":"Lazy","Eloquent":"Inarticulate","Empathetic":"Callous","Erudite":"Ignorant","Ethical":"Unethical","Exemplary":"Deplorable","Fastidious":"Slovenly","Fortuitous":"Unfortunate","Generous":"Stingy","Gregarious":"Solitary","Humble":"Arrogant","Impartial":"Biased","Innovative":"Conventional","Judicious":"Reckless","Magnanimous":"Petty","Meticulous":"Careless","Munificent":"Stingy","Objective":"Subjective","Optimistic":"Pessimistic","Perspicacious":"Obtuse","Philanthropic":"Selfish","Pragmatic":"Idealistic","Prudent":"Reckless","Sagacious":"Foolish","Scrupulous":"Unscrupulous","Steadfast":"Fickle","Tenacious":"Weak","Trustworthy":"Untrustworthy","Veracious":"Dishonest","Virtuous":"Vicious","Aberrant":"Normal","Abrasive":"Gentle","Aloof":"Friendly","Apathetic":"Passionate","Arrogant":"Humble","Avaricious":"Generous","Bellicose":"Peaceful","Belligerent":"Peaceful","Cantankerous":"Pleasant","Capricious":"Consistent","Conceited":"Humble","Conniving":"Honest","Dastardly":"Honorable","Deceitful":"Honest","Derisive":"Respectful","Dogmatic":"Flexible","Duplicitous":"Honest","Egocentric":"Altruistic","Fallacious":"Valid","Glib":"Thoughtful","Haughty":"Humble","Hypocritical":"Sincere","Imperious":"Humble","Impetuous":"Cautious","Indolent":"Diligent","Insolent":"Respectful","Malevolent":"Benevolent","Mendacious":"Truthful","Miserly":"Generous","Narcissistic":"Selfless","Nefarious":"Virtuous","Obsequious":"Assertive","Obstinate":"Flexible","Ostentatious":"Modest","Parsimonious":"Generous","Petulant":"Patient","Pompous":"Modest","Pretentious":"Modest","Pugnacious":"Peaceful","Quarrelsome":"Agreeable","Querulous":"Content","Rapacious":"Generous","Recalcitrant":"Obedient","Sanctimonious":"Sincere","Sardonic":"Sincere","Slovenly":"Neat","Surreptitious":"Open","Truculent":"Peaceful","Uncouth":"Refined","Unscrupulous":"Principled","Vacuous":"Thoughtful","Vindictive":"Forgiving","Adamant":"Flexible","Alluring":"Repellent","Ardent":"Apathetic","Baleful":"Benign","Cacophony":"Harmony","Chaotic":"Orderly","Clandestine":"Open","Cogent":"Weak","Convoluted":"Simple","Cornucopia":"Scarcity","Cryptic":"Clear","Decorous":"Improper","Ebullient":"Subdued","Effervescent":"Dull","Enigmatic":"Clear","Ephemeral":"Permanent","Ethereal":"Earthly","Euphoric":"Miserable","Florid":"Pale","Furtive":"Open","Garrulous":"Taciturn","Haphazard":"Systematic","Immaculate":"Filthy","Impervious":"Permeable","Inscrutable":"Obvious","Jocular":"Serious","Laconic":"Verbose","Loquacious":"Taciturn","Luminous":"Dark","Mercurial":"Stable","Myriad":"Few","Nebulous":"Clear","Opulent":"Sparse","Palpable":"Imperceptible","Penurious":"Abundant","Placid":"Turbulent","Precarious":"Stable","Pristine":"Dirty","Quaint":"Modern","Resplendent":"Dull","Scintillating":"Dull","Serendipitous":"Unfortunate","Somnolent":"Alert","Stoic":"Emotional","Succinct":"Verbose","Superfluous":"Essential","Tawdry":"Elegant","Tempestuous":"Calm","Torpid":"Energetic","Ubiquitous":"Rare","Undulating":"Flat","Vivacious":"Dull","Volatile":"Stable","Altruism":"Selfishness","Ambiguity":"Clarity","Autonomy":"Dependence","Camaraderie":"Hostility","Complacency":"Vigilance","Elation":"Despair","Empathy":"Indifference","Ennui":"Enthusiasm","Equanimity":"Anxiety","Fallacy":"Truth","Fortitude":"Weakness","Hegemony":"Equality","Hubris":"Humility","Infamy":"Honor","Insouciance":"Concern","Levity":"Seriousness","Malaise":"Wellness","Nuance":"Simplicity","Optimism":"Pessimism","Perseverance":"Quitting","Pessimism":"Optimism","Piety":"Irreverence","Pragmatism":"Idealism","Resilience":"Fragility","Reverence":"Disrespect","Synergy":"Discord","Temerity":"Caution","Tranquility":"Turmoil","Veracity":"Falsehood","Abdicate":"Assume","Acquiesce":"Resist","Admonish":"Praise","Advocate":"Oppose","Belittle":"Praise","Capitulate":"Resist","Coalesce":"Separate","Coerce":"Persuade","Condone":"Condemn","Conflate":"Distinguish","Corroborate":"Contradict","Decry":"Praise","Delineate":"Obscure","Disseminate":"Suppress","Elucidate":"Confuse","Encroach":"Retreat","Enervate":"Energize","Espouse":"Reject","Exacerbate":"Improve","Exonerate":"Convict","Facilitate":"Hinder","Galvanize":"Sedate","Instigate":"Calm","Lambaste":"Praise","Obfuscate":"Clarify","Perpetuate":"End","Placate":"Anger","Refute":"Confirm","Renounce":"Accept","Undermine":"Support","Usurp":"Yield","Validate":"Invalidate","Wane":"Wax","Acumen":"Dullness","Affinity":"Aversion","Alacrity":"Sluggishness","Austerity":"Luxury","Brevity":"Length","Candid":"Evasive","Chuffed":"Displeased","Dearth":"Abundance","Decorum":"Impropriety","Dissonance":"Harmony","Efficacy":"Ineffectiveness","Elusive":"Obvious","Fetching":"Repulsive","Finesse":"Clumsiness","Fluctuate":"Stabilize","Heinous":"Virtuous","Inept":"Skillful","Inexorable":"Avoidable","Resilient":"Fragile","Solace":"Misery","Tenuous":"Strong","Adjudicate":"Ignore","Ambiguous":"Clear","Ameliorate":"Worsen","Approbation":"Disapproval","Assiduous":"Lazy","Auspicious":"Inauspicious","Autonomous":"Dependent","Bellwether":"Follower","Circumspect":"Reckless","Contrite":"Unrepentant","Corpulent":"Thin","Deference":"Disrespect","Derision":"Respect","Discern":"Overlook","Disparate":"Similar","Efficacious":"Ineffective","Expedient":"Impractical","Incontrovertible":"Debatable","Insidious":"Obvious","Mitigate":"Aggravate","Opprobrium":"Praise","Perfunctory":"Thorough","Pernicious":"Benign","Promulgate":"Suppress","Propriety":"Impropriety","Prosaic":"Imaginative","Reticent":"Talkative","Retrenchment":"Expansion","Salient":"Obscure","Substantiate":"Disprove","Sycophant":"Critic","Unprecedented":"Common","Verbatim":"Paraphrased","Zealous":"Apathetic","Ambivalence":"Certainty","Anguish":"Joy","Apathy":"Enthusiasm","Apprehension":"Confidence","Awe":"Contempt","Contentment":"Discontent","Despondency":"Hopefulness","Euphoria":"Depression","Exasperation":"Patience","Foreboding":"Hope","Gratification":"Disappointment","Melancholy":"Cheerfulness","Misgiving":"Confidence","Resentment":"Goodwill","Serenity":"Anxiety","Solace":"Torment","Trepidation":"Confidence","Zeal":"Apathy","Befuddled":"Clear","Beleaguered":"Supported","Boisterous":"Quiet","Felicity":"Misfortune","Insatiable":"Satisfied","Lethargy":"Vitality","Peculiar":"Common","Quiescent":"Active","Quintessential":"Atypical","Unfathomable":"Understandable","Utopia":"Dystopia","Zenith":"Nadir"};
-
-        const latinTerms = [
-    {word: "Ad hoc", definition: "Created for a particular purpose as necessary.", pronunciation: "ad HOK"},
-    {word: "Alibi", definition: "A claim of being elsewhere when a crime occurred.", pronunciation: "AL-ih-by"},
-    {word: "Arrears", definition: "Money owed that should have been paid earlier.", pronunciation: "uh-REERZ"},
-    {word: "Bona fide", definition: "Genuine; real.", pronunciation: "BOH-nuh FY-dee"},
-    {word: "Carpe diem", definition: "Seize the day.", pronunciation: "KAR-peh DEE-em"},
-    {word: "Caveat", definition: "A warning or proviso.", pronunciation: "KAV-ee-at"},
-    {word: "De facto", definition: "In fact, whether by right or not.", pronunciation: "de FAK-toh"},
-    {word: "Ergo", definition: "Therefore.", pronunciation: "UR-goh"},
-    {word: "Ex officio", definition: "By virtue of one's position or status.", pronunciation: "eks uh-FISH-ee-oh"},
-    {word: "Fulcrum", definition: "The point on which a lever rests or pivots.", pronunciation: "FUL-kruhm"},
-    {word: "Grosso modo", definition: "Roughly speaking; approximately.", pronunciation: "GROH-soh MOH-doh"},
-    {word: "Habeas corpus", definition: "A writ requiring a person under arrest to appear before a judge.", pronunciation: "HAY-bee-uhs KOR-puhs"},
-    {word: "Honorarium", definition: "A payment for professional services.", pronunciation: "on-uh-RAIR-ee-uhm"},
-    {word: "In absentia", definition: "While not present.", pronunciation: "in ab-SEN-shee-uh"},
-    {word: "Ipso facto", definition: "By that very fact or act.", pronunciation: "IP-soh FAK-toh"},
-    {word: "Mea culpa", definition: "An acknowledgment of one's fault or error.", pronunciation: "MAY-uh KUL-puh"},
-    {word: "Modus operandi", definition: "A particular way of doing something.", pronunciation: "MOH-duhs op-er-AN-dee"},
-    {word: "Omertà", definition: "A code of silence about criminal activity.", pronunciation: "oh-MER-tah"},
-    {word: "Per annum", definition: "For each year.", pronunciation: "pur AN-um"},
-    {word: "Per capita", definition: "For each person.", pronunciation: "pur KAP-ih-tuh"},
-    {word: "Per se", definition: "By itself; intrinsically.", pronunciation: "pur SAY"},
-    {word: "Pro bono", definition: "Done without compensation for public good.", pronunciation: "proh BOH-noh"},
-    {word: "Quid pro quo", definition: "A favour granted in return for something.", pronunciation: "kwid proh KWOH"},
-    {word: "Quorum", definition: "The minimum number needed for proceedings.", pronunciation: "KWOR-uhm"},
-    {word: "Reductio ad absurdum", definition: "Proving something false by showing absurd consequences.", pronunciation: "rih-DUK-tee-oh ad ab-SUR-dum"},
-    {word: "Status quo", definition: "The existing state of affairs.", pronunciation: "STAY-tuhs KWOH"},
-    {word: "Subpoena", definition: "A writ ordering a person to attend court.", pronunciation: "suh-PEE-nuh"},
-    {word: "Vice versa", definition: "With the main items reversed.", pronunciation: "VY-see VUR-suh"}
-];
-
-const sayingsIdioms = [
-    {word: "A load of tosh", definition: "Nonsense; rubbish.", origin: "British"},
-    {word: "A skunk at the garden party", definition: "An unwelcome presence that ruins an event.", origin: "American"},
-    {word: "A thorn in my side", definition: "A constant source of annoyance.", origin: "Biblical origin"},
-    {word: "A very big name in a very small room", definition: "Someone important only in a limited context.", origin: ""},
-    {word: "As useful as a chocolate teapot", definition: "Completely useless.", origin: "British"},
-    {word: "At an ebb", definition: "At a low point or in decline.", origin: "Nautical origin"},
-    {word: "Batten down the hatches", definition: "Prepare for trouble or difficulty.", origin: "Nautical origin"},
-    {word: "Bricking it", definition: "Very scared or nervous.", origin: "British slang"},
-    {word: "Can't be arsed", definition: "Can't be bothered.", origin: "British slang"},
-    {word: "Chickens coming home to roost", definition: "Past mistakes coming back to cause problems.", origin: ""},
-    {word: "Chomping at the bit", definition: "Eager and impatient to do something.", origin: "From horse riding"},
-    {word: "Come up trumps", definition: "To be successful, especially unexpectedly.", origin: "From card games"},
-    {word: "Dancing on the head of a pin", definition: "Engaging in pointless debate over trivialities.", origin: "Medieval theological debates"},
-    {word: "Dog's dinner", definition: "A mess; also, dressed flashily.", origin: "British"},
-    {word: "Ebb and flow", definition: "The way something varies or changes.", origin: "Nautical origin"},
-    {word: "Even money", definition: "Equal chances of success or failure.", origin: "Gambling"},
-    {word: "Find one's footing", definition: "Establish oneself securely in a situation.", origin: ""},
-    {word: "Fits and starts", definition: "Irregular bursts of activity.", origin: ""},
-    {word: "Gnashing of teeth", definition: "Expressing anguish or frustration.", origin: "Biblical"},
-    {word: "Grinning like a Cheshire cat", definition: "Having a broad, mischievous smile.", origin: "From Alice in Wonderland"},
-    {word: "Grist to the mill", definition: "Something that can be used to advantage.", origin: "From grain milling"},
-    {word: "Happy as a dog with two tails", definition: "Extremely happy.", origin: ""},
-    {word: "Haven't the foggiest", definition: "Have no idea at all.", origin: "British"},
-    {word: "Having a barney", definition: "Having an argument.", origin: "British slang"},
-    {word: "In a bizzle", definition: "In a moment; soon.", origin: "British slang"},
-    {word: "In tow", definition: "Being pulled along or accompanied.", origin: "Nautical"},
-    {word: "It's hard to read the label from inside the bottle", definition: "Difficult to see your own situation clearly.", origin: ""},
-    {word: "Keep at arm's length", definition: "Avoid becoming too friendly or involved.", origin: ""},
-    {word: "Lose one's rag", definition: "Lose one's temper.", origin: "British"},
-    {word: "No one is as smart as you think or dumb as you hope", definition: "People are rarely as extreme as we assume.", origin: ""},
-    {word: "Not least by", definition: "Especially because of.", origin: ""},
-    {word: "Not on your nelly", definition: "Absolutely not.", origin: "British (Cockney rhyming slang)"},
-    {word: "On an even keel", definition: "Steady, stable, and well-balanced.", origin: "Nautical origin"},
-    {word: "One swallow does not make a summer", definition: "One good event doesn't mean things are permanently better.", origin: "From Aristotle"},
-    {word: "Overplay one's hand", definition: "Spoil one's chance by trying too hard.", origin: "From card games"},
-    {word: "Pride comes before the fall", definition: "Arrogance leads to downfall.", origin: "Biblical (Proverbs)"},
-    {word: "Put the cat among the pigeons", definition: "Do something to cause trouble or controversy.", origin: "British"},
-    {word: "Shoe-leather", definition: "Effort expended in walking or investigating.", origin: "Journalism"},
-    {word: "Showing someone up", definition: "Embarrassing someone publicly.", origin: ""},
-    {word: "Snatched defeat from the jaws of victory", definition: "Lost when winning seemed certain.", origin: ""},
-    {word: "Spick and span", definition: "Neat, clean, and tidy.", origin: ""},
-    {word: "Squeaky wheel gets the oil", definition: "Those who complain loudest get attention.", origin: "American"},
-    {word: "Strings to one's bow", definition: "Multiple skills or options available.", origin: "From archery"},
-    {word: "Taking it in stride", definition: "Dealing calmly with difficulties.", origin: ""},
-    {word: "The answer is a piece of string", definition: "The answer depends entirely on circumstances.", origin: ""},
-    {word: "The bee's knees", definition: "An excellent person or thing.", origin: "1920s slang"},
-    {word: "The nature of the beast", definition: "The inherent character of something.", origin: ""},
-    {word: "The thin end of the wedge", definition: "A small beginning that leads to bigger problems.", origin: ""},
-    {word: "Toe the line", definition: "Conform to rules or standards.", origin: ""},
-    {word: "Trump card", definition: "A decisive advantage held in reserve.", origin: "From card games"},
-    {word: "Turkeys don't vote for Christmas", definition: "People don't support things against their interests.", origin: "British"},
-    {word: "Two halves of the same walnut", definition: "Very similar things or people.", origin: ""},
-    {word: "Waiting with bated breath", definition: "Anxiously anticipating something.", origin: ""},
-    {word: "Went down like a lead balloon", definition: "Was very poorly received.", origin: ""},
-    {word: "Won't be a tick", definition: "Will only be a moment.", origin: "British"},
-    {word: "Off one's trolley", definition: "Mad or insane.", origin: "British slang"},
-    {word: "On the piss", definition: "Drinking alcohol, usually heavily.", origin: "British slang (vulgar)"},
-    {word: "Sod's law", definition: "Anything that can go wrong will go wrong.", origin: "British (similar to Murphy's Law)"},
-    {word: "Taking the mickey", definition: "Teasing or making fun of someone.", origin: "British slang"},
-    {word: "Throw a spanner in the works", definition: "To cause problems or prevent something from happening.", origin: "British"},
-    {word: "Throw in the towel", definition: "To give up or admit defeat.", origin: "From boxing"},
-    {word: "Up for grabs", definition: "Available to anyone who is interested.", origin: "Informal"},
-    {word: "CBA", definition: "Can't be arsed (can't be bothered)", origin: "Slang"},
-    {word: "Ta", definition: "Thanks", origin: "Slang"}
-];
-
-const britVsAmericanVocab = [
-    {british: "Aubergine", american: "Eggplant", note: ""},
-    {british: "Autumn", american: "Fall", note: "Seasons"},
-    {british: "Baked beans", american: "Pork and beans", note: ""},
-    {british: "Banger", american: "Sausage", note: ""},
-    {british: "Barrister", american: "Trial lawyer", note: ""},
-    {british: "Beetroot", american: "Beets", note: ""},
-    {british: "Bill (restaurant)", american: "Check", note: ""},
-    {british: "Biro", american: "Ballpoint pen", note: ""},
-    {british: "Biscuit", american: "Cookie", note: ""},
-    {british: "Bonnet", american: "Hood (of a car)", note: ""},
-    {british: "Boot", american: "Trunk (of a car)", note: ""},
-    {british: "Braces", american: "Suspenders", note: "Braces = orthodontic in US"},
-    {british: "Brolly", american: "Umbrella", note: ""},
-    {british: "Bum bag", american: "Fanny pack", note: ""},
-    {british: "Bungalow", american: "Ranch-style house", note: ""},
-    {british: "Car park", american: "Parking lot", note: ""},
-    {british: "Caravan", american: "Trailer/RV", note: ""},
-    {british: "Chemist", american: "Pharmacy", note: ""},
-    {british: "Chips", american: "French fries", note: ""},
-    {british: "Clingfilm", american: "Plastic wrap", note: ""},
-    {british: "Cooker", american: "Stove/Oven", note: ""},
-    {british: "Coriander", american: "Cilantro", note: ""},
-    {british: "Cot", american: "Crib", note: ""},
-    {british: "Cotton bud", american: "Q-tip", note: ""},
-    {british: "Cotton wool", american: "Cotton balls", note: ""},
-    {british: "Courgette", american: "Zucchini", note: ""},
-    {british: "Crisps", american: "Potato chips", note: ""},
-    {british: "Curtains", american: "Drapes", note: ""},
-    {british: "Diary", american: "Calendar/Planner", note: ""},
-    {british: "Drawing pin", american: "Thumbtack", note: ""},
-    {british: "Dressing gown", american: "Robe", note: ""},
-    {british: "Dual carriageway", american: "Divided highway", note: ""},
-    {british: "Dummy", american: "Pacifier", note: ""},
-    {british: "Dungarees", american: "Overalls", note: ""},
-    {british: "Dustbin", american: "Trash can", note: ""},
-    {british: "Engaged (phone)", american: "Busy (line)", note: ""},
-    {british: "Estate car", american: "Station wagon", note: ""},
-    {british: "Fizzy drink", american: "Soda/Pop", note: ""},
-    {british: "Flat", american: "Apartment", note: ""},
-    {british: "Flyover", american: "Overpass", note: ""},
-    {british: "Football", american: "Soccer", note: ""},
-    {british: "Fortnight", american: "Two weeks", note: ""},
-    {british: "Fringe", american: "Bangs", note: "Hair"},
-    {british: "Full stop", american: "Period", note: "Punctuation"},
-    {british: "Garden", american: "Yard", note: ""},
-    {british: "Gherkin", american: "Pickle", note: ""},
-    {british: "Ground floor", american: "First floor", note: ""},
-    {british: "Handbag", american: "Purse", note: ""},
-    {british: "Hire", american: "Rent", note: ""},
-    {british: "Holiday", american: "Vacation", note: ""},
-    {british: "Hoover", american: "Vacuum cleaner", note: "Brand name"},
-    {british: "Ice lolly", american: "Popsicle", note: ""},
-    {british: "Jacket potato", american: "Baked potato", note: ""},
-    {british: "Jam", american: "Jelly", note: "Fruit preserve"},
-    {british: "Jelly", american: "Jello", note: "Dessert"},
-    {british: "Jug", american: "Pitcher", note: ""},
-    {british: "Jumper", american: "Sweater", note: ""},
-    {british: "Junction", american: "Intersection", note: ""},
-    {british: "Lift", american: "Elevator", note: ""},
-    {british: "Lorry", american: "Truck", note: ""},
-    {british: "Maths", american: "Math", note: ""},
-    {british: "Mobile", american: "Cellphone", note: ""},
-    {british: "Mum", american: "Mom", note: ""},
-    {british: "Nappy", american: "Diaper", note: ""},
-    {british: "Noughts and crosses", american: "Tic-tac-toe", note: "Game"},
-    {british: "Nursery school", american: "Preschool", note: ""},
-    {british: "Off-licence", american: "Liquor store", note: ""},
-    {british: "Overtaking", american: "Passing", note: "Driving"},
-    {british: "Pavement", american: "Sidewalk", note: ""},
-    {british: "Petrol", american: "Gasoline", note: ""},
-    {british: "Plaster", american: "Band-Aid", note: "Adhesive bandage"},
-    {british: "Post", american: "Mail", note: ""},
-    {british: "Postbox", american: "Mailbox", note: ""},
-    {british: "Postcode", american: "Zip code", note: ""},
-    {british: "Pram", american: "Stroller", note: ""},
-    {british: "Queue", american: "Line", note: ""},
-    {british: "Ring (phone)", american: "Call", note: ""},
-    {british: "Roundabout", american: "Traffic circle/Rotary", note: ""},
-    {british: "Rubber", american: "Eraser", note: "Also slang for condom in UK"},
-    {british: "Rubbish bin", american: "Garbage can", note: ""},
-    {british: "Saloon car", american: "Sedan", note: ""},
-    {british: "Sellotape", american: "Scotch tape", note: "Brand names"},
-    {british: "Shop", american: "Store", note: ""},
-    {british: "Skirting board", american: "Baseboard", note: ""},
-    {british: "Sledge", american: "Sled", note: ""},
-    {british: "Solicitor", american: "Attorney/Lawyer", note: ""},
-    {british: "Spanner", american: "Wrench", note: ""},
-    {british: "Sparkling water", american: "Carbonated water", note: ""},
-    {british: "Stabilisers", american: "Training wheels", note: "Bicycle"},
-    {british: "Surgery", american: "Doctor's office", note: ""},
-    {british: "Swede", american: "Rutabaga", note: "Vegetable"},
-    {british: "Ta", american: "Thanks", note: "British informal"},
-    {british: "Takeaway", american: "Takeout", note: ""},
-    {british: "Tap", american: "Faucet", note: ""},
-    {british: "Telly", american: "Television/TV", note: ""},
-    {british: "Timetable", american: "Schedule", note: ""},
-    {british: "Tin", american: "Can", note: ""},
-    {british: "Tip", american: "Dump/Landfill", note: "Rubbish disposal site"},
-    {british: "To let", american: "For rent", note: "Property"},
-    {british: "Torch", american: "Flashlight", note: ""},
-    {british: "Trainers", american: "Sneakers", note: ""},
-    {british: "Trolley", american: "Shopping cart", note: ""},
-    {british: "Underground/Tube", american: "Subway", note: "London transit"},
-    {british: "Waistcoat", american: "Vest", note: ""},
-    {british: "Washing-up liquid", american: "Dish soap", note: ""},
-    {british: "Wellington boots", american: "Rain boots", note: ""},
-    {british: "Windscreen", american: "Windshield", note: ""},
-    {british: "Zebra crossing", american: "Crosswalk", note: ""},
-    {british: "Zed", american: "Zee", note: "Letter 'Z'"}
-];
-
-const britVsAmericanSpelling = [
-    {british: "Colour", american: "Color"},
-    {british: "Favour", american: "Favor"},
-    {british: "Honour", american: "Honor"},
-    {british: "Rumour", american: "Rumor"},
-    {british: "Centre", american: "Center"},
-    {british: "Theatre", american: "Theater"},
-    {british: "Metre", american: "Meter"},
-    {british: "Licence (n)", american: "License"},
-    {british: "Defence", american: "Defense"},
-    {british: "Offence", american: "Offense"},
-    {british: "Grey", american: "Gray"},
-    {british: "Travelling", american: "Traveling"},
-    {british: "Signalling", american: "Signaling"},
-    {british: "Cancelled", american: "Canceled"}
-];
-
-const aVsBComparisons = {
-    "mug_vs_cup": {
-        title: "Mug vs Cup",
-        headers: ["Aspect", "Mug", "Cup"],
-        rows: [
-            ["Handle", "Single, large handle", "May have one handle or two (teacup)"],
-            ["Shape", "Cylindrical, straight sides", "Often tapered or rounded"],
-            ["Saucer", "Never has a saucer", "Often paired with a saucer"],
-            ["Size", "Typically larger (250-350ml)", "Typically smaller (150-250ml)"],
-            ["Use", "Informal, everyday", "Can be formal (teacup)"],
-            ["Material", "Often ceramic or enamel", "Ceramic, bone china, porcelain"]
-        ]
-    },
-    "light_vs_lite": {
-        title: "\"Light\" vs \"Lite\"",
-        headers: ["Aspect", "Light", "Lite"],
-        rows: [
-            ["Standard English", "Yes - the correct spelling", "No - informal/marketing term"],
-            ["Meanings", "Natural agent for visibility; not heavy; low-fat/calorie", "Only: low-calorie or low-fat"],
-            ["Usage", "All contexts", "Primarily product packaging (US)"],
-            ["Example", "\"light beer\", \"light salad dressing\"", "\"lite yogurt\", \"lite chips\""],
-            ["Formality", "Formal and informal", "Informal only"],
-            ["Recognition", "Oxford English Dictionary standard", "Regarded as less preferred form"]
-        ]
-    },
-    "tea_british": {
-        title: "Tea (British meanings)",
-        headers: ["Context", "Meaning"],
-        rows: [
-            ["Tea (beverage)", "The hot drink made from tea leaves"],
-            ["Tea (meal - South)", "Afternoon tea; light meal with sandwiches and cakes"],
-            ["Tea (meal - North)", "Evening meal; dinner"]
-        ]
-    },
-    "image_vs_photo": {
-        title: "Image vs Photo",
-        headers: ["Aspect", "Image", "Photo"],
-        rows: [
-            ["Definition", "A visual representation of something", "A picture made using a camera"],
-            ["Scope", "Broader - includes drawings, graphics, digital art, photos", "Narrower - specifically photographs"],
-            ["Origin", "Can be created by any means", "Created by capturing light on a sensor/film"],
-            ["Usage", "\"Digital image\", \"brand image\", \"mental image\"", "\"Take a photo\", \"photo album\""],
-            ["Technical", "Any visual file (PNG, SVG, etc.)", "Usually JPEG, implies real-world capture"]
-        ]
-    },
-    "blinds_vs_curtains": {
-        title: "Blinds vs Curtains",
-        headers: ["Aspect", "Blinds", "Curtains"],
-        rows: [
-            ["Material", "Hard materials (wood, metal, plastic)", "Soft fabric"],
-            ["Mechanism", "Slats that tilt or roll up", "Hang from a rod, drawn sideways or tied back"],
-            ["Light control", "Precise - can angle slats", "Less precise - open or closed"],
-            ["Insulation", "Less insulating", "Better thermal and sound insulation"],
-            ["Style", "Modern, minimalist", "Traditional, cosy, decorative"],
-            ["Cleaning", "Wipe down", "Usually require washing"]
-        ]
-    },
-    "display_vs_screen_vs_monitor": {
-        title: "Display vs Screen vs Monitor",
-        headers: ["Aspect", "Display", "Screen", "Monitor"],
-        rows: [
-            ["Definition", "Technology that shows visual output", "The physical surface showing images", "A standalone display device"],
-            ["Scope", "Broadest - any visual output system", "The viewing surface itself", "Specific hardware device"],
-            ["Usage", "\"OLED display\", \"display technology\"", "\"Touch screen\", \"screen size\"", "\"Computer monitor\", \"monitor settings\""],
-            ["Context", "Technical specifications", "Physical component", "Complete peripheral device"],
-            ["Examples", "\"Retina display\"", "\"Cracked screen\"", "\"Dual monitor setup\""]
-        ]
-    },
-    "deliberation_vs_debate": {
-        title: "Deliberation vs Debate",
-        headers: ["Aspect", "Deliberation", "Debate"],
-        rows: [
-            ["Purpose", "Careful consideration to reach a decision", "Arguing opposing viewpoints"],
-            ["Tone", "Thoughtful, measured, collaborative", "Competitive, adversarial"],
-            ["Outcome", "Consensus or considered decision", "Winner/loser or unchanged positions"],
-            ["Format", "Discussion, weighing options", "Structured argument with sides"],
-            ["Example", "\"Jury deliberation\"", "\"Parliamentary debate\""],
-            ["Etymology", "Latin deliberare (to weigh carefully)", "Latin battere (to fight)"]
-        ]
-    },
-    "protest_vs_demonstration": {
-        title: "Protest vs Demonstration",
-        headers: ["Aspect", "Protest", "Demonstration"],
-        rows: [
-            ["Connotation", "Opposition, dissent, against something", "Can be for or against; showing support"],
-            ["Tone", "Often more confrontational", "Can be peaceful display"],
-            ["Focus", "Expressing disagreement", "Displaying opinion publicly"],
-            ["Examples", "\"Protest the decision\"", "\"Demonstration of support\""],
-            ["Overlap", "All protests are demonstrations", "Not all demonstrations are protests"]
-        ]
-    },
-    "efficiency_vs_efficacy": {
-        title: "Efficiency vs Efficacy",
-        headers: ["Aspect", "Efficiency", "Efficacy"],
-        rows: [
-            ["Definition", "Doing things with minimal waste (time, resources)", "Ability to produce the desired result"],
-            ["Focus", "How well resources are used", "Whether it works at all"],
-            ["Question answered", "\"How economically does it work?\"", "\"Does it work?\""],
-            ["Example", "\"The engine's fuel efficiency\"", "\"The drug's efficacy in trials\""],
-            ["Measurement", "Output relative to input", "Success rate at achieving goal"],
-            ["Context", "Operations, processes", "Medicine, treatments, methods"]
-        ]
-    },
-    "cement_vs_concrete": {
-        title: "Cement vs Concrete",
-        headers: ["Aspect", "Cement", "Concrete"],
-        rows: [
-            ["Definition", "A binding powder/paste", "A building material"],
-            ["Composition", "iteite calcium, silicon, aluminum, iron", "Cement + water + sand + gravel/aggregate"],
-            ["Role", "Ingredient (the \"glue\")", "Final product"],
-            ["Usage", "Mixed with water to bind materials", "Used for construction (paths, buildings)"],
-            ["Standalone", "Rarely used alone", "Used as structural material"],
-            ["Common error", "\"Cement pavement\" ✗", "\"Concrete pavement\" ✓"]
-        ]
-    },
-    "under_vs_below_vs_beneath": {
-        title: "Under vs Below vs Beneath",
-        headers: ["Aspect", "Under", "Below", "Beneath"],
-        rows: [
-            ["Physical position", "Directly underneath, covered by", "Lower than, not necessarily directly", "Directly underneath (formal)"],
-            ["Contact", "Often implies contact or covering", "Usually no contact", "May or may not have contact"],
-            ["Formality", "Neutral", "Neutral", "More formal/literary"],
-            ["Abstract use", "\"Under pressure\", \"under control\"", "\"Below average\", \"below zero\"", "\"Beneath one's dignity\""],
-            ["Example", "\"Under the table\"", "\"Below sea level\"", "\"Beneath the surface\""],
-            ["Nuance", "Covered or controlled by", "Lower in position/rank", "Can imply \"unworthy of\""]
-        ]
-    },
-    "sieve_vs_sift_vs_colander_vs_strainer": {
-        title: "Sieve vs Sift vs Colander vs Strainer",
-        headers: ["Aspect", "Sieve", "Sift", "Colander", "Strainer"],
-        rows: [
-            ["Type", "Noun (tool)", "Verb (action)", "Noun (tool)", "Noun (tool)"],
-            ["Mesh size", "Fine mesh", "N/A - the action", "Large holes", "Variable mesh"],
-            ["Primary use", "Flour, fine particles", "Separating fine from coarse", "Draining pasta, vegetables", "Draining liquids, catching solids"],
-            ["Shape", "Flat or bowl with handle", "N/A", "Bowl with handles, feet", "Bowl or cone with handle"],
-            ["Example", "\"Pass through a sieve\"", "\"Sift the flour\"", "\"Drain in a colander\"", "\"Pour through a strainer\""]
-        ]
-    },
-    "warm_vs_hot": {
-        title: "Warm vs Hot",
-        headers: ["Aspect", "Warm", "Hot"],
-        rows: [
-            ["Temperature", "Moderately heated, comfortable", "High temperature, potentially uncomfortable"],
-            ["Touch", "Pleasant to touch", "May be too hot to touch"],
-            ["Tea/drinks", "Cooled down, drinkable", "Freshly made, may need to cool"],
-            ["Perception", "Comfortable, cosy", "Intense, can be unpleasant"],
-            ["Weather", "Pleasant (15-25°C)", "Uncomfortable heat (30°C+)"],
-            ["Figurative", "\"Warm welcome\" (friendly)", "\"Hot temper\" (intense)"]
-        ]
-    },
-    "discreet_vs_discrete_vs_discretion": {
-        title: "Discreet vs Discrete vs Discretion",
-        headers: ["Aspect", "Discreet", "Discrete", "Discretion"],
-        rows: [
-            ["Meaning", "Careful not to attract attention; tactful", "Separate, individually distinct", "The quality of being discreet; freedom to decide"],
-            ["Part of speech", "Adjective", "Adjective", "Noun"],
-            ["Usage", "\"Be discreet about the surprise\"", "\"Three discrete categories\"", "\"Use your discretion\""],
-            ["Context", "Social situations, secrecy", "Mathematics, data, classification", "Judgment, confidentiality"],
-            ["Memory tip", "Discreet = \"ee\" together (keeping together/secret)", "Discrete = \"e\"s separated (things separated)", "Related to \"discreet\""],
-            ["Common error", "Often confused with discrete", "Often confused with discreet", "N/A"]
-        ]
-    },
-    "titled_vs_entitled": {
-        title: "Titled vs Entitled",
-        headers: ["Aspect", "Titled", "Entitled"],
-        rows: [
-            ["Meaning 1", "Having a title (nobility)", "Having a right to something"],
-            ["Meaning 2", "Named/called (for works)", "Named/called (for works) - disputed"],
-            ["Nobility", "\"A titled lady\" (has noble title)", "Not used for nobility"],
-            ["Rights", "Not used for rights", "\"Entitled to a refund\""],
-            ["Works", "\"A book titled 'War and Peace'\"", "\"A book entitled 'War and Peace'\" (acceptable)"],
-            ["Preference", "Preferred for naming works", "Preferred for rights; acceptable for works"],
-            ["Note", "Less ambiguous for naming", "Can sound pretentious for naming"]
-        ]
-    },
-    "rule_vs_law": {
-        title: "Rule vs Law",
-        headers: ["Aspect", "Rule", "Law"],
-        rows: [
-            ["Authority", "Can be informal or formal", "Formal, established by government/nature"],
-            ["Enforcement", "Varies; social pressure, guidelines", "Legal system, courts, or natural forces"],
-            ["Flexibility", "Can be bent or broken informally", "Breaking has serious consequences"],
-            ["Scope", "Specific contexts (games, house rules)", "Society-wide or universal"],
-            ["\"Of the jungle\"", "✗ \"Rule of the jungle\" (incorrect)", "✓ \"Law of the jungle\" (correct idiom)"],
-            ["Examples", "\"House rules\", \"rules of the game\"", "\"Criminal law\", \"laws of physics\""],
-            ["Nature", "Human-made guidelines", "Can be natural (\"law of gravity\")"]
-        ]
-    }
-};
 
         // Game state
         let currentSection = 'vocabulary';
@@ -3037,76 +1957,19 @@ const aVsBComparisons = {
         }, { passive: true });
 
         function getWords() {
-            if (firebaseWordsCache) {
-                if (currentCategory === 'all') {
-                    return shuffleArray([...allWordsFlat]);
-                }
-                return shuffleArray([...(firebaseWordsCache[currentCategory] || [])]);
-            }
-            // Fallback to hardcoded
-            if (currentCategory === 'all') {
-                let allWords = [];
-                Object.keys(vocabulary).forEach(cat => { allWords = allWords.concat(vocabulary[cat]); });
-                return shuffleArray(allWords);
-            }
-            return shuffleArray([...vocabulary[currentCategory]]);
+            return shuffleArray(currentCategory === 'all' ? allWordsFlat : (firebaseWordsCache?.[currentCategory] || []));
         }
 
         function getSectionWords() {
             const cat = document.getElementById('categoryFilter').value;
-
-            if (currentSection === 'vocabulary') {
-                return getWords(); // existing behavior
+            if (currentSection === 'vocabulary') return getWords();
+            let items = [...(sectionWords[currentSection] || [])];
+            if (currentSection === 'sayings' && cat !== 'all') {
+                if (cat === 'other') items = items.filter(w => !['british','nautical','biblical'].some(k => w.category.toLowerCase().includes(k)));
+                else items = items.filter(w => w.category.toLowerCase().includes(cat.toLowerCase()));
             }
-
-            if (currentSection === 'latin') {
-                return shuffleArray(latinTerms.map(t => ({
-                    ...t, id: t.word.toLowerCase().replace(/\s+/g, '_'), category: 'latin'
-                })));
-            }
-
-            if (currentSection === 'sayings') {
-                let items = sayingsIdioms.map(s => ({
-                    ...s, id: s.word.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''), category: s.origin || 'Other'
-                }));
-                if (cat !== 'all') {
-                    if (cat === 'Nautical') items = items.filter(i => i.category.toLowerCase().includes('nautical'));
-                    else if (cat === 'Biblical') items = items.filter(i => i.category.toLowerCase().includes('biblical'));
-                    else if (cat === 'British') items = items.filter(i => i.category.toLowerCase().includes('british'));
-                    else if (cat === 'other') items = items.filter(i => !['british','nautical','biblical'].some(k => i.category.toLowerCase().includes(k)));
-                }
-                return shuffleArray(items);
-            }
-
-            if (currentSection === 'britam') {
-                let vocabItems = britVsAmericanVocab.map(b => ({
-                    word: b.british, definition: b.american, note: b.note,
-                    id: 'ba_' + b.british.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''),
-                    category: 'vocab', british: b.british, american: b.american
-                }));
-                let spellingItems = britVsAmericanSpelling.map(b => ({
-                    word: b.british, definition: b.american,
-                    id: 'bs_' + b.british.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''),
-                    category: 'spelling', british: b.british, american: b.american
-                }));
-                let all = [...vocabItems, ...spellingItems];
-                if (cat === 'vocab') all = vocabItems;
-                else if (cat === 'spelling') all = spellingItems;
-                return shuffleArray(all);
-            }
-
-            if (currentSection === 'avsb') {
-                return shuffleArray(Object.keys(aVsBComparisons).map(key => {
-                    const comp = aVsBComparisons[key];
-                    return {
-                        word: comp.title, id: 'avsb_' + key,
-                        definition: comp.rows.map(r => r[0]).join(', '),
-                        category: 'avsb', compKey: key
-                    };
-                }));
-            }
-
-            return getWords();
+            if (currentSection === 'britam' && cat !== 'all') items = items.filter(w => w.category === cat);
+            return shuffleArray(items);
         }
 
         function shuffleArray(array) {
@@ -3962,7 +2825,7 @@ const aVsBComparisons = {
             // Enriched flashcard for all non-avsb sections
             let enrichedBack = '';
             if (currentSection === 'vocabulary') {
-                const d = (typeof wordDetails !== 'undefined') ? wordDetails[word.word] : null;
+                const d = word;
                 if (d) {
                     enrichedBack = `
                         <div class="enriched-back">
@@ -3978,7 +2841,7 @@ const aVsBComparisons = {
                     enrichedBack = `<div style="text-align: center;"><p style="font-size: 1.2em; color: var(--text);">${word.definition}</p></div>`;
                 }
             } else if (currentSection === 'latin') {
-                const d = (typeof latinDetails !== 'undefined') ? latinDetails[word.word] : null;
+                const d = word;
                 if (d) {
                     enrichedBack = `
                         <div class="enriched-back">
@@ -3993,7 +2856,7 @@ const aVsBComparisons = {
                     enrichedBack = `<div style="text-align: center;"><p style="font-size: 1.2em; color: var(--text);">${word.definition}</p></div>`;
                 }
             } else if (currentSection === 'sayings') {
-                const d = (typeof sayingsDetails !== 'undefined') ? sayingsDetails[word.word] : null;
+                const d = word;
                 if (d) {
                     enrichedBack = `
                         <div class="enriched-back">
@@ -4008,7 +2871,7 @@ const aVsBComparisons = {
                     enrichedBack = `<div style="text-align: center;"><p style="font-size: 1.2em; color: var(--text);">${word.definition}</p></div>`;
                 }
             } else if (currentSection === 'britam') {
-                const d = (typeof britamDetails !== 'undefined') ? britamDetails[word.word] : null;
+                const d = word;
                 if (d) {
                     enrichedBack = `
                         <div class="enriched-back">
@@ -4069,14 +2932,12 @@ const aVsBComparisons = {
         }
 
         function renderFillBlank(content, word) {
-            const exampleSentences = [
-                `The ${word.word.toLowerCase()} nature of the situation made it difficult to handle.`,
-                `She was known for being particularly ${word.word.toLowerCase()} in her approach.`,
-                `His ${word.word.toLowerCase()} attitude was evident to everyone.`,
-                `The ${word.word.toLowerCase()} behavior demonstrated their true character.`
-            ];
-            const sentence = exampleSentences[Math.floor(Math.random() * exampleSentences.length)];
-            const blankedSentence = sentence.replace(word.word.toLowerCase(), '_____');
+            const matchingExamples = (word.examples || []).filter(example => example.toLowerCase().includes(word.word.toLowerCase()));
+            const sentence = matchingExamples[Math.floor(Math.random() * matchingExamples.length)];
+            const wordAt = sentence ? sentence.toLowerCase().indexOf(word.word.toLowerCase()) : -1;
+            const blankedSentence = sentence
+                ? sentence.slice(0, wordAt) + '_____' + sentence.slice(wordAt + word.word.length)
+                : '_____ — ' + word.definition;
 
             const wrongAnswers = getRandomWords(3, word.word);
             const allOptions = shuffleArray([...wrongAnswers, word]);
@@ -4214,7 +3075,7 @@ const aVsBComparisons = {
 
         function getRandomWords(count, excludeWord) {
             const source = currentSection === 'vocabulary' ?
-                (allWordsFlat.length > 0 ? allWordsFlat : Object.keys(vocabulary).reduce((acc, cat) => acc.concat(vocabulary[cat]), [])) :
+                allWordsFlat :
                 getSectionWords();
             return shuffleArray(source.filter(w => w.word !== excludeWord)).slice(0, count);
         }
@@ -4371,24 +3232,8 @@ const aVsBComparisons = {
         // WORD DETAIL MODAL (tap to learn more)
         // ============================================
         function generateExampleSentence(word) {
-            const templates = [
-                { s: `The professor described the theory as <em>${word.word.toLowerCase()}</em>, noting its complexity.`, fits: ['abstract', 'descriptive', 'formal'] },
-                { s: `Her <em>${word.word.toLowerCase()}</em> demeanor impressed everyone at the meeting.`, fits: ['positive', 'formal', 'emotions'] },
-                { s: `Critics called the decision <em>${word.word.toLowerCase()}</em>, sparking widespread debate.`, fits: ['negative', 'abstract', 'descriptive'] },
-                { s: `He tried to <em>${word.word.toLowerCase()}</em> the situation before it escalated further.`, fits: ['actions'] },
-                { s: `There was a sense of <em>${word.word.toLowerCase()}</em> in the air as the results were announced.`, fits: ['emotions', 'abstract'] },
-                { s: `She approached the challenge with <em>${word.word.toLowerCase()}</em>, earning the respect of her peers.`, fits: ['positive', 'everyday'] },
-            ];
-            // Try to find a template that fits the category
-            const catFits = templates.filter(t => t.fits.includes(word.category));
-            if (catFits.length > 0) return catFits[Math.floor(Math.random() * catFits.length)].s;
-            // Generic fallback
-            const generic = [
-                `The word "<em>${word.word.toLowerCase()}</em>" perfectly captures this concept.`,
-                `One might describe the scene as truly <em>${word.word.toLowerCase()}</em>.`,
-                `In context, <em>${word.word.toLowerCase()}</em> conveys a nuanced meaning.`
-            ];
-            return generic[Math.floor(Math.random() * generic.length)];
+            const examples = word.examples || [];
+            return examples.length ? examples[Math.floor(Math.random() * examples.length)] : 'No example available yet.';
         }
 
         // Voice selection: prefer natural-sounding British voices
@@ -4464,7 +3309,7 @@ const aVsBComparisons = {
             let enrichedHtml = '';
 
             if (currentSection === 'vocabulary') {
-                const d = (typeof wordDetails !== 'undefined') ? wordDetails[word.word] : null;
+                const d = word;
                 const fallbackExample = generateExampleSentence(word);
                 enrichedHtml = `
                     <div class="detail-section">
@@ -4529,7 +3374,7 @@ const aVsBComparisons = {
                     ${statsHtml}
                 `;
             } else if (currentSection === 'latin') {
-                const d = (typeof latinDetails !== 'undefined') ? latinDetails[word.word] : null;
+                const d = word;
                 enrichedHtml = `
                     <div class="detail-section">
                         <div class="detail-section-label">Definition</div>
@@ -4582,7 +3427,7 @@ const aVsBComparisons = {
                     ${statsHtml}
                 `;
             } else if (currentSection === 'sayings') {
-                const d = (typeof sayingsDetails !== 'undefined') ? sayingsDetails[word.word] : null;
+                const d = word;
                 enrichedHtml = `
                     <div class="detail-section">
                         <div class="detail-section-label">Meaning</div>
@@ -4621,7 +3466,7 @@ const aVsBComparisons = {
                     ${statsHtml}
                 `;
             } else if (currentSection === 'britam') {
-                const d = (typeof britamDetails !== 'undefined') ? britamDetails[word.word] : null;
+                const d = word;
                 enrichedHtml = `
                     <div class="detail-section">
                         <div class="detail-section-label">Translation</div>
@@ -4676,7 +3521,7 @@ const aVsBComparisons = {
             }
 
             const overlay = document.createElement('div');
-            overlay.className = 'word-detail-overlay';
+            overlay.className = 'word-detail-overlay word-info-overlay';
             overlay.onclick = function(e) {
                 if (e.target === overlay) hideWordDetail();
             };
@@ -4693,7 +3538,7 @@ const aVsBComparisons = {
         }
 
         function hideWordDetail() {
-            const overlay = document.querySelector('.word-detail-overlay');
+            const overlay = document.querySelector('.word-info-overlay');
             if (overlay) overlay.remove();
         }
 
@@ -5100,9 +3945,18 @@ const aVsBComparisons = {
             btn.textContent = 'Adding...';
 
             try {
-                const docRef = await db.collection('communityWords').add(wordData);
-                // Also add to local in-memory data so it's immediately usable
-                addCommunityWordToLocal(wordData);
+                if (sectionWords[section].some(w => ContentStore.normalizeWord(w.word) === ContentStore.normalizeWord(wordData.word))) {
+                    throw new Error('This word already exists in this section.');
+                }
+                const id = ContentStore.newId(section, wordData.word);
+                wordData = {...wordData, schemaVersion:2, source:'community', community:true, progressId:id,
+                    category: section === 'sayings' ? (wordData.origin || 'Other') : section === 'britam' ? 'vocab' : wordData.category || section};
+                const docRef = db.collection('words').doc(id);
+                await db.runTransaction(async transaction => {
+                    if ((await transaction.get(docRef)).exists) throw new Error('This word already exists in this section.');
+                    transaction.set(docRef, wordData);
+                });
+                upsertContentRecord(id, wordData);
                 showAddMsg(msgEl, 'Added! Enriching with AI...', false);
 
                 // Enrich with Gemini in the background
@@ -5112,7 +3966,7 @@ const aVsBComparisons = {
                         if (enriched) {
                             showAddMsg(msgEl, '"' + wordData.word + '" added and enriched!', false);
                         } else {
-                            showAddMsg(msgEl, '"' + wordData.word + '" added! (enrichment will retry later)', false);
+                            showAddMsg(msgEl, '"' + wordData.word + '" added! (AI enrichment unavailable)', false);
                         }
                     } catch (aiErr) {
                         console.warn('AI enrichment error:', aiErr);
@@ -5213,55 +4067,6 @@ const aVsBComparisons = {
             }
         }
 
-        function addCommunityWordToLocal(data) {
-            const id = data.word.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '') + '_community';
-            const wordObj = {
-                word: data.word,
-                definition: data.definition,
-                pronunciation: data.pronunciation || '',
-                id: id,
-                category: data.category || data.section,
-                community: true
-            };
-
-            if (data.section === 'vocabulary') {
-                if (!vocabulary['community']) vocabulary['community'] = [];
-                vocabulary['community'].push(wordObj);
-                allWordsFlat.push(wordObj);
-            } else if (data.section === 'latin') {
-                latinTerms.push({ word: data.word, definition: data.definition, pronunciation: data.pronunciation || '' });
-            } else if (data.section === 'sayings') {
-                sayingsIdioms.push({ word: data.word, definition: data.definition, origin: data.origin || 'Other' });
-            } else if (data.section === 'britam') {
-                britVsAmericanVocab.push({ british: data.british, american: data.american, note: data.note || '' });
-            }
-        }
-
-        async function loadCommunityWords() {
-            try {
-                const snapshot = await db.collection('communityWords').get();
-                snapshot.forEach(doc => {
-                    const data = doc.data();
-                    addCommunityWordToLocal(data);
-                    // Load enriched data into detail objects if available
-                    if (data.enriched) {
-                        if (data.section === 'vocabulary' && typeof wordDetails !== 'undefined') {
-                            wordDetails[data.word] = data.enriched;
-                        } else if (data.section === 'latin' && typeof latinDetails !== 'undefined') {
-                            latinDetails[data.word] = data.enriched;
-                        } else if (data.section === 'sayings' && typeof sayingsDetails !== 'undefined') {
-                            sayingsDetails[data.word] = data.enriched;
-                        } else if (data.section === 'britam' && typeof britamDetails !== 'undefined') {
-                            britamDetails[data.word] = data.enriched;
-                        }
-                    }
-                });
-                if (snapshot.size > 0) console.log('Loaded ' + snapshot.size + ' community words');
-            } catch (e) {
-                console.log('Could not load community words:', e.message);
-            }
-        }
-
         function showResults() {
             if (autoAdvanceTimeout) { clearTimeout(autoAdvanceTimeout); autoAdvanceTimeout = null; }
             document.getElementById('gameArea').classList.add('showing-results');
@@ -5300,6 +4105,13 @@ const aVsBComparisons = {
                 console.warn('Service Worker registration failed:', err);
             });
         }
+
+        window.render_game_to_text = function() {
+            return JSON.stringify({section:currentSection, mode:currentMode, index:currentIndex,
+                word:currentWords[currentIndex]?.word || null, score,
+                contentCounts:Object.fromEntries(Object.entries(sectionWords).map(([key,value]) => [key,value.length])),
+                detailOpen:!!document.querySelector('.word-info-overlay')});
+        };
 
         function updateOnlineStatus() {
             const banner = document.getElementById('offlineBanner');
@@ -5389,25 +4201,16 @@ const aVsBComparisons = {
                 const text = result.response.text();
                 // Parse JSON from response, stripping any markdown fences
                 const cleaned = text.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
-                const enriched = JSON.parse(cleaned);
+                const enriched = ContentStore.details(section, JSON.parse(cleaned));
+                if (!Object.keys(enriched).length) return null;
 
-                // Save enriched data to Firestore
+                // Enrich the same canonical record that the game reads.
                 const db = firebase.firestore();
-                await db.collection('communityWords').doc(firestoreDocId).update({
-                    enriched: enriched,
+                await db.collection('words').doc(firestoreDocId).update({
+                    ...enriched,
                     enrichedAt: firebase.firestore.FieldValue.serverTimestamp()
                 });
-
-                // Update local word_details data
-                if (section === 'vocabulary' && typeof wordDetails !== 'undefined') {
-                    wordDetails[wordData.word] = enriched;
-                } else if (section === 'latin' && typeof latinDetails !== 'undefined') {
-                    latinDetails[wordData.word] = enriched;
-                } else if (section === 'sayings' && typeof sayingsDetails !== 'undefined') {
-                    sayingsDetails[wordData.word] = enriched;
-                } else if (section === 'britam' && typeof britamDetails !== 'undefined') {
-                    britamDetails[wordData.word] = enriched;
-                }
+                window.updateContentDetails(firestoreDocId, enriched);
 
                 console.log('Enriched "' + wordData.word + '" with AI data');
                 return enriched;
