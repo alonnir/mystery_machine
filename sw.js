@@ -1,14 +1,14 @@
 // Service Worker for Vocabulary Dojo PWA
 // Handles caching, offline support, and asset management
 
-const CACHE_NAME = 'vocab-dojo-v3';
+const CACHE_NAME = 'vocab-dojo-v4';
 const AUDIO_CACHE = 'vocab-dojo-audio-v1';
 
 // Core assets to precache on install
 const PRECACHE_URLS = [
   './',
   './index.html',
-  './word_details.js',
+  './content-store.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png'
@@ -85,9 +85,14 @@ self.addEventListener('fetch', (event) => {
   // NAVIGATION REQUESTS: always serve cached index.html as fallback
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request).catch(() => {
-        console.log('[SW] Navigation offline, serving cached index.html');
-        return caches.match('./index.html') || caches.match('./');
+      fetch(request).then(async response => {
+        if (response.ok) {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put('./index.html', response.clone());
+        }
+        return response;
+      }).catch(async () => {
+        return (await caches.match('./index.html')) || (await caches.match('./'));
       })
     );
     return;
